@@ -11,6 +11,7 @@ import './character-creator.css';
 
 interface CharacterCreatorProps {
   onBack: () => void;
+  backLabel?: string;
   onSignOut: () => void;
 }
 
@@ -26,7 +27,11 @@ interface CreateCharacterResponse {
 
 const steps = ['Identidade', 'Atributos', 'Habilidades', 'Revisão'];
 
-export default function CharacterCreator({ onBack, onSignOut }: CharacterCreatorProps) {
+export default function CharacterCreator({
+  onBack,
+  backLabel = 'Voltar ao início',
+  onSignOut,
+}: CharacterCreatorProps) {
   const [rules, setRules] = useState<GameRules>();
   const [storageMode, setStorageMode] = useState<'memory' | 'supabase'>();
   const [loading, setLoading] = useState(true);
@@ -180,7 +185,7 @@ export default function CharacterCreator({ onBack, onSignOut }: CharacterCreator
       <main className="creator-shell">
         <header className="creator-header">
           <button className="creator-back" type="button" onClick={onBack}>
-            ← Voltar
+            ← {backLabel}
           </button>
           <span className="creator-brand">MESTRE DE BOLSO</span>
           <button className="account-signout" type="button" onClick={onSignOut}>Sair</button>
@@ -202,7 +207,7 @@ export default function CharacterCreator({ onBack, onSignOut }: CharacterCreator
       <main className="creator-shell">
         <header className="creator-header">
           <button className="creator-back" type="button" onClick={onBack}>
-            ← Início
+            ← {backLabel}
           </button>
           <span className="creator-brand">MESTRE DE BOLSO</span>
           <button className="account-signout" type="button" onClick={onSignOut}>Sair</button>
@@ -233,7 +238,7 @@ export default function CharacterCreator({ onBack, onSignOut }: CharacterCreator
           )}
           <div className="creator-success-actions">
             <button className="creator-primary" type="button" onClick={onBack}>
-              Voltar ao início
+              {backLabel}
             </button>
             <button className="creator-secondary" type="button" onClick={startAnotherCharacter}>
               Criar outro personagem

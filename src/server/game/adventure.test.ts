@@ -215,7 +215,7 @@ test('runs a campaign from its opening through checks, combat, inventory, and co
     const firstAction = await fetch(`${baseUrl}/api/adventures/${sessionId}/actions`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ action: 'Tento convencer o guarda a abrir os portões.' }),
+      body: JSON.stringify({ action: 'Tento convencer o guarda a abrir os portões.', combatantId: characterId }),
     });
     assert.equal(firstAction.status, 200);
     const afterCheck = await firstAction.json() as {
@@ -231,7 +231,7 @@ test('runs a campaign from its opening through checks, combat, inventory, and co
     const secondAction = await fetch(`${baseUrl}/api/adventures/${sessionId}/actions`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ action: 'Ataco o guarda com minha lâmina curta.' }),
+      body: JSON.stringify({ action: 'Ataco o guarda com minha lâmina curta.', combatantId: characterId }),
     });
     assert.equal(secondAction.status, 200);
     const afterAttack = await secondAction.json() as {
@@ -248,7 +248,7 @@ test('runs a campaign from its opening through checks, combat, inventory, and co
     const thirdAction = await fetch(`${baseUrl}/api/adventures/${sessionId}/actions`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ action: 'Procuro algo útil nas pedras do portão.' }),
+      body: JSON.stringify({ action: 'Procuro algo útil nas pedras do portão.', combatantId: characterId }),
     });
     assert.equal(thirdAction.status, 200);
 
@@ -377,7 +377,7 @@ test('does not execute or save a mechanical suggestion outside the active rules'
       {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ action: 'Procuro uma saída.' }),
+        body: JSON.stringify({ action: 'Procuro uma saída.', combatantId: characterId }),
       },
     );
 
@@ -418,7 +418,7 @@ test('supplies exact event, distance, and stat bounds to the AI', async () => {
       {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ action: 'Sigo pela estrada.' }),
+        body: JSON.stringify({ action: 'Sigo pela estrada.', combatantId: characterId }),
       },
     );
     const context = JSON.parse(ai.requests[1][1].content) as {
@@ -517,7 +517,7 @@ test('repairs a missing check field before rolling or saving the action', async 
       {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ action: 'Tento convencer o guarda.' }),
+        body: JSON.stringify({ action: 'Tento convencer o guarda.', combatantId: characterId }),
       },
     );
     const state = await repository.getAdventure(created.adventure.session.id, 'test-user');

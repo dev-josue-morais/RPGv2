@@ -98,6 +98,7 @@
 .adventure-field input,
 .adventure-field select,
 .adventure-field textarea,
+.action-composer select,
 .action-composer textarea {
   width: 100%;
   min-height: 45px;
@@ -124,6 +125,16 @@
   outline: 2px solid rgb(53 84 68 / 15%);
 }
 
+.action-composer select:focus {
+  border-color: var(--green);
+  outline: 2px solid rgb(53 84 68 / 15%);
+}
+
+.action-composer select:disabled {
+  cursor: not-allowed;
+  opacity: 0.65;
+}
+
 .adventure-primary {
   display: inline-flex;
   min-height: 45px;
@@ -148,6 +159,91 @@
 .adventure-primary:disabled {
   cursor: wait;
   opacity: 0.62;
+}
+
+.adventure-secondary {
+  display: inline-flex;
+  min-height: 42px;
+  align-items: center;
+  justify-content: center;
+  padding: 0 14px;
+  border: 1px solid #c9c3b4;
+  border-radius: 5px;
+  background: #fffdf8;
+  color: var(--green);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.adventure-secondary:hover:not(:disabled) {
+  border-color: var(--green);
+  background: #f4f3eb;
+}
+
+.adventure-secondary:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.campaign-preparation {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px 20px;
+  margin: 18px 0;
+  padding: 18px 20px;
+  border: 1px solid #d8d2c4;
+  border-left: 4px solid var(--rust);
+  border-radius: 7px;
+  background: rgb(251 248 240 / 92%);
+}
+
+.campaign-preparation-copy h2 {
+  margin: 5px 0;
+  color: var(--ink);
+  font-family: Georgia, 'Times New Roman', serif;
+  font-size: 20px;
+  font-weight: 500;
+}
+
+.campaign-preparation-copy p,
+.campaign-setup-status {
+  margin: 0;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.55;
+}
+
+.campaign-preparation-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.campaign-invite-share {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  grid-column: 1 / -1;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid #e9e4d9;
+}
+
+.campaign-invite-share .adventure-field {
+  min-width: 0;
+  margin: 0;
+}
+
+.campaign-invite-share .adventure-field input {
+  font-size: 11px;
+}
+
+.campaign-setup-status {
+  grid-column: 1 / -1;
 }
 
 .lobby-card > .adventure-primary {
@@ -254,6 +350,161 @@
 
 .game-header {
   min-height: 74px;
+}
+
+.realtime-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #74786e;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.realtime-status > span {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #a6a99f;
+}
+
+.realtime-status-connected > span {
+  background: #647456;
+  box-shadow: 0 0 0 3px rgba(100, 116, 86, 0.12);
+}
+
+.realtime-status-reconnecting > span,
+.realtime-status-connecting > span {
+  background: #b89b57;
+  animation: realtime-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes realtime-pulse {
+  50% { opacity: 0.35; }
+}
+
+.combat-panel {
+  margin: 16px 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.72);
+  overflow: hidden;
+}
+
+.combat-panel-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.combat-panel-heading h2 {
+  margin: 3px 0 0;
+  font-family: Georgia, serif;
+  font-size: 18px;
+}
+
+.combat-admin-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.initiative-order {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  padding: 12px;
+}
+
+.initiative-combatant {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  min-height: 68px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #f8f8f3;
+}
+
+.initiative-combatant.is-active {
+  border-color: #69775a;
+  box-shadow: 0 0 0 2px rgba(105, 119, 90, 0.12);
+}
+
+.initiative-position {
+  display: grid;
+  width: 28px;
+  height: 28px;
+  place-items: center;
+  border-radius: 50%;
+  background: #e5e9df;
+  color: var(--green);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.initiative-combatant strong,
+.initiative-combatant small,
+.initiative-hp span,
+.initiative-hp strong {
+  display: block;
+}
+
+.initiative-combatant small {
+  margin-top: 3px;
+  color: #777a70;
+  font-size: 9px;
+}
+
+.initiative-hp {
+  text-align: right;
+  font-size: 9px;
+}
+
+.initiative-hp span {
+  color: #777a70;
+}
+
+.initiative-hp strong {
+  margin-top: 4px;
+}
+
+.combat-turn-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+
+.combat-history {
+  padding: 12px 16px;
+  max-height: 150px;
+  overflow: auto;
+}
+
+.combat-history p {
+  margin: 7px 0 0;
+  color: #55594d;
+  font-size: 12px;
+}
+
+.combat-history p span {
+  color: #777a70;
+  margin-right: 5px;
+  font-size: 9px;
+  font-weight: 700;
+  text-transform: uppercase;
 }
 
 .game-title {
@@ -583,6 +834,174 @@
   padding: 16px;
 }
 
+.invite-notice {
+  position: fixed;
+  z-index: 5;
+  top: 16px;
+  left: 50%;
+  display: flex;
+  width: min(560px, calc(100% - 32px));
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 16px;
+  transform: translateX(-50%);
+  border: 1px solid #d8d2c4;
+  border-radius: 6px;
+  background: #fffdf8;
+  box-shadow: 0 8px 24px rgb(61 54 38 / 14%);
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.invite-notice button,
+.invite-row button,
+.member-remove-button {
+  border: 0;
+  background: transparent;
+  color: var(--green);
+  cursor: pointer;
+  font: inherit;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.invite-management {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.invite-management .adventure-link {
+  justify-self: start;
+  padding: 6px 0;
+}
+
+.invite-management .adventure-field {
+  margin: 0;
+}
+
+.invite-management .adventure-field input {
+  font-size: 10px;
+}
+
+.invite-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid #e9e4d9;
+  color: var(--muted);
+  font-size: 9px;
+}
+
+.member-remove-button {
+  padding: 4px 0;
+  color: var(--rust);
+}
+
+.roster-character {
+  grid-template-columns: 28px minmax(0, 1fr) auto auto;
+}
+
+.roster-view-button {
+  padding: 5px 0;
+  border: 0;
+  background: transparent;
+  color: var(--green);
+  cursor: pointer;
+  font-size: 9px;
+  font-weight: 700;
+}
+
+.roster-sheet-preview {
+  padding: 10px 0 12px 35px;
+  border-top: 1px solid #e9e4d9;
+}
+
+.roster-sheet-preview > p {
+  margin: 0 0 8px;
+  color: var(--muted);
+  font-size: 9px;
+}
+
+.roster-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px 12px;
+}
+
+.roster-stat-grid > span {
+  display: flex;
+  justify-content: space-between;
+  gap: 7px;
+  color: #5e6057;
+  font-size: 9px;
+}
+
+.roster-stat-grid strong {
+  color: var(--ink);
+}
+
+.roster-skill-grid {
+  margin-top: 8px;
+}
+
+.roster-assignee {
+  display: grid;
+  grid-column: 1 / -1;
+  gap: 5px;
+  color: #46483f;
+  font-size: 9px;
+  font-weight: 700;
+}
+
+.roster-assignee select,
+.roster-add-character select {
+  width: 100%;
+  min-height: 36px;
+  padding: 8px 10px;
+  border: 1px solid #d8d2c4;
+  border-radius: 5px;
+  background: #fffdf8;
+  color: var(--ink);
+  font: inherit;
+  font-size: 11px;
+}
+
+.roster-help {
+  margin: 12px 0;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.6;
+}
+
+.roster-create-character {
+  width: 100%;
+  margin-top: 10px;
+}
+
+.roster-add-character {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 9px;
+}
+
+.roster-add-character .adventure-field {
+  margin: 0;
+}
+
+.roster-add-character .adventure-link {
+  min-height: 36px;
+}
+
+.roster-confirm {
+  width: 100%;
+  margin-top: 12px;
+}
+
 .sidebar-card-heading {
   display: flex;
   align-items: center;
@@ -738,11 +1157,56 @@
   }
 }
 
+@media (max-width: 850px) {
+  .initiative-order {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 @media (max-width: 600px) {
   .adventure-shell,
   .game-shell {
     width: calc(100% - 28px);
     padding-bottom: 24px;
+  }
+
+  .combat-panel-heading,
+  .combat-turn-footer {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .combat-admin-actions {
+    width: 100%;
+  }
+
+  .combat-admin-actions > button {
+    flex: 1;
+  }
+
+  .initiative-order {
+    grid-template-columns: 1fr;
+  }
+
+  .campaign-preparation {
+    grid-template-columns: 1fr;
+    padding: 15px;
+  }
+
+  .campaign-preparation-actions {
+    justify-content: stretch;
+  }
+
+  .campaign-preparation-actions > button {
+    flex: 1 1 140px;
+  }
+
+  .campaign-invite-share {
+    grid-template-columns: 1fr;
+  }
+
+  .campaign-invite-share .adventure-secondary {
+    width: 100%;
   }
 
   .adventure-header,

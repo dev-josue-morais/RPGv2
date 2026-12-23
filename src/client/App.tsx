@@ -1,10 +1,11 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import CharacterCreator from './CharacterCreator';
 import AdventureLobby from './AdventureLobby';
 import AdventureGame from './AdventureGame';
 import type { AdventureState } from '../shared/game/adventure';
 import AuthGate from './AuthGate';
 import type { AuthUser } from './auth-client';
+import { apiFetch } from './auth-client';
 
 type AppScreen = 'home' | 'character' | 'lobby' | 'game';
 
@@ -57,23 +58,82 @@ function AuthenticatedApp({
   const [screen, setScreen] = useState<AppScreen>('home');
   const [lobbyMode, setLobbyMode] = useState<'new' | 'continue'>('new');
   const [activeAdventure, setActiveAdventure] = useState<AdventureState>();
+  const [inviteNotice, setInviteNotice] = useState<string>();
+  const [returnToGameAfterCharacter, setReturnToGameAfterCharacter] = useState(false);
+
+  useEffect(() => {
+    const hash = window.location.hash;
+    if (!hash.startsWith('#invite=')) {
+      return;
+    }
+
+    const token = new URLSearchParams(hash.slice(1)).get('invite');
+    window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
+    if (!token) {
+      setInviteNotice('O link de convite não contém um código válido.');
+      return;
+    }
+
+    let active = true;
+    void apiFetch('/api/campaign-invites/accept', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token }),
+    })
+      .then(readResponse<{ campaign: { campaignName: string } }>)
+      .then(({ campaign }) => {
+        if (active) {
+          setInviteNotice(`Você entrou na campanha “${campaign.campaignName}”.`);
+          setLobbyMode('continue');
+          setScreen('lobby');
+        }
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setInviteNotice(error instanceof Error ? error.message : 'Não foi possível aceitar o convite.');
+          setLobbyMode('continue');
+          setScreen('lobby');
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
 
   if (screen === 'character') {
-    return <CharacterCreator onBack={() => setScreen('home')} onSignOut={onSignOut} />;
+    return (
+      <CharacterCreator
+        onBack={() => setScreen(returnToGameAfterCharacter ? 'game' : 'home')}
+        backLabel={returnToGameAfterCharacter ? 'Voltar à campanha' : 'Voltar ao início'}
+        onSignOut={onSignOut}
+      />
+    );
   }
 
   if (screen === 'lobby') {
     return (
+      <>
+      {inviteNotice && (
+        <div className="invite-notice" role="status">
+          <span>{inviteNotice}</span>
+          <button type="button" onClick={() => setInviteNotice(undefined)} aria-label="Fechar aviso">×</button>
+        </div>
+      )}
       <AdventureLobby
         mode={lobbyMode}
         onBack={() => setScreen('home')}
         onSignOut={onSignOut}
-        onCreateCharacter={() => setScreen('character')}
+        onCreateCharacter={() => {
+          setReturnToGameAfterCharacter(false);
+          setScreen('character');
+        }}
         onOpenAdventure={(adventure) => {
           setActiveAdventure(adventure);
           setScreen('game');
         }}
       />
+      </>
     );
   }
 
@@ -81,6 +141,11 @@ function AuthenticatedApp({
     return (
       <AdventureGame
         initialAdventure={activeAdventure}
+        currentUserId={user.id}
+        onCreateCharacter={() => {
+          setReturnToGameAfterCharacter(true);
+          setScreen('character');
+        }}
         onBack={() => setScreen('lobby')}
         onSignOut={onSignOut}
         onUpdate={setActiveAdventure}
@@ -274,6 +339,21 @@ function AuthenticatedApp({
       </footer>
     </main>
   );
+}
+
+async function readResponse<T>(response: Response): Promise<T> {
+  const body: unknown = await response.json();
+  if (!response.ok) {
+    const message =
+      typeof body === 'object' &&
+      body !== null &&
+      'error' in body &&
+      typeof body.error === 'string'
+        ? body.error
+        : 'Não foi possível aceitar o convite.';
+    throw new Error(message);
+  }
+  return body as T;
 }
 
 export default App;

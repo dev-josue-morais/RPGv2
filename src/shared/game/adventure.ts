@@ -57,6 +57,7 @@ export interface AdventureMessage {
   role: AdventureMessageRole;
   content: string;
   createdAt: string;
+  actorCombatantId?: string;
   mechanics: AdventureMechanicDisplay[];
 }
 
@@ -85,10 +86,12 @@ export interface AdventureState {
   character: CombatantSheet;
   combatants: CombatantSheet[];
   inventory: InventoryItem[];
+  combatantInventories: Record<string, InventoryItem[]>;
   messages: AdventureMessage[];
   events: AdventureEvent[];
   rules: GameRules;
   storageMode: 'memory' | 'supabase';
+  combat?: CombatState;
 }
 
 export interface AdventureListItem {
@@ -98,4 +101,46 @@ export interface AdventureListItem {
   characterName: string;
   status: AdventureStatus;
   updatedAt: string;
+}
+
+export type CombatStatus = 'ACTIVE' | 'ENDED';
+export type CombatantCombatStatus = 'ACTIVE' | 'INCAPACITATED' | 'DEAD';
+
+export interface CombatantTurnState {
+  id: string;
+  kind: 'PLAYER' | 'NPC' | 'MONSTER';
+  name: string;
+  controllerUserId?: string;
+  initiative: number;
+  position: number;
+  status: CombatantCombatStatus;
+  participated: boolean;
+  currentHp: number;
+  maxHp: number;
+  defense: number;
+}
+
+export interface CombatHistoryEntry {
+  id: string;
+  round: number;
+  combatantId: string;
+  combatantName: string;
+  actorUserId: string;
+  action: string;
+  createdAt: string;
+}
+
+export interface CombatState {
+  id: string;
+  campaignId: string;
+  adventureId: string;
+  status: CombatStatus;
+  round: number;
+  activeCombatantId?: string;
+  initiativeOrder: string[];
+  combatants: CombatantTurnState[];
+  history: CombatHistoryEntry[];
+  updatedAt: string;
+  endedAt?: string;
+  version: number;
 }

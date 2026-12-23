@@ -2,12 +2,44 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import type {
   AdventureMechanicDisplay,
   AdventureState,
+  CombatState,
 } from '../shared/game/adventure';
+import type { RealtimeEvent } from '../shared/game/realtime';
 import { apiFetch } from './auth-client';
 import './adventure.css';
 
+interface CampaignParticipantView {
+  id: string;
+  userId: string;
+  role: 'LEADER' | 'PLAYER';
+  status: 'ACTIVE' | 'REMOVED';
+  joinedAt: string;
+}
+
+interface CampaignInviteView {
+  id: string;
+  status: 'PENDING' | 'USED' | 'EXPIRED' | 'CANCELLED';
+  expiresAt: string;
+}
+
+interface CampaignCharacterView {
+  character: AdventureState['character'];
+  controller?: {
+    participantId: string;
+    userId: string;
+  };
+}
+
+interface CampaignRosterView {
+  finalizedAt?: string;
+  participants: CampaignParticipantView[];
+  characters: CampaignCharacterView[];
+}
+
 interface AdventureGameProps {
   initialAdventure: AdventureState;
+  currentUserId: string;
+  onCreateCharacter: () => void;
   onBack: () => void;
   onSignOut: () => void;
   onUpdate: (adventure: AdventureState) => void;
@@ -15,6 +47,8 @@ interface AdventureGameProps {
 
 export default function AdventureGame({
   initialAdventure,
+  currentUserId,
+  onCreateCharacter,
   onBack,
   onSignOut,
   onUpdate,
@@ -25,7 +59,155 @@ export default function AdventureGame({
   const [ending, setEnding] = useState(false);
   const [error, setError] = useState<string>();
   const [panel, setPanel] = useState<'sheet' | 'inventory'>();
+  const [participants, setParticipants] = useState<CampaignParticipantView[]>([]);
+  const [roster, setRoster] = useState<CampaignRosterView>();
+  const [assignmentDraft, setAssignmentDraft] = useState<Record<string, string>>({});
+  const [availableCharacters, setAvailableCharacters] = useState<AdventureState['character'][]>([]);
+  const [characterToAttach, setCharacterToAttach] = useState('');
+  const [selectedCharacterId, setSelectedCharacterId] = useState('');
+  const [expandedCharacterId, setExpandedCharacterId] = useState<string>();
+  const [savingRoster, setSavingRoster] = useState(false);
+  const [creatingInvite, setCreatingInvite] = useState(false);
+  const [inviteCopied, setInviteCopied] = useState(false);
+  const [invites, setInvites] = useState<CampaignInviteView[]>([]);
+  const [inviteLink, setInviteLink] = useState<string>();
+  const [loadingMembers, setLoadingMembers] = useState(true);
+  const [memberError, setMemberError] = useState<string>();
+  const [realtimeStatus, setRealtimeStatus] = useState<'connecting' | 'connected' | 'reconnecting'>('connecting');
+  const [combat, setCombat] = useState<CombatState>();
+  const [combatLoading, setCombatLoading] = useState(false);
   const historyEnd = useRef<HTMLDivElement>(null);
+  const realtimeSequence = useRef(0);
+  const realtimeSeen = useRef(new Set<string>());
+  const realtimeReconnectTimer = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    void loadCampaignMembers();
+  }, [adventure.campaign.id]);
+
+  useEffect(() => {
+    void loadCombat();
+  }, [adventure.session.id]);
+
+  useEffect(() => {
+    const campaignId = adventure.campaign.id;
+    const abortController = new AbortController();
+    let stopped = false;
+
+    async function connect(): Promise<void> {
+      setRealtimeStatus(realtimeSequence.current === 0 ? 'connecting' : 'reconnecting');
+      try {
+        const snapshotResponse = await apiFetch(
+          `/api/adventures/${encodeURIComponent(adventure.session.id)}`,
+        );
+        const snapshotBody = await readResponse<{ adventure: AdventureState }>(snapshotResponse);
+        applySnapshot(snapshotBody.adventure);
+
+        const response = await apiFetch(
+          `/api/campaigns/${encodeURIComponent(campaignId)}/events`,
+          { signal: abortController.signal },
+        );
+        if (!response.ok || !response.body) {
+          throw new Error('O canal de sincronização não está disponível.');
+        }
+        setRealtimeStatus('connected');
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        while (!stopped) {
+          const result = await reader.read();
+          if (result.done) break;
+          buffer += decoder.decode(result.value, { stream: true });
+          const chunks = buffer.split('\n\n');
+          buffer = chunks.pop() ?? '';
+          for (const chunk of chunks) {
+            for (const event of parseSseEvents(chunk)) {
+              applyRealtimeEvent(event);
+            }
+          }
+        }
+      } catch (connectionError) {
+        if (!stopped) setRealtimeStatus('reconnecting');
+      }
+
+      if (!stopped) {
+        realtimeReconnectTimer.current = window.setTimeout(() => void connect(), 3000);
+      }
+    }
+
+    function applySnapshot(next: AdventureState): void {
+      setAdventure(next);
+      onUpdate(next);
+    }
+
+    async function applyRealtimeEvent(event: RealtimeEvent): Promise<void> {
+      if (realtimeSeen.current.has(event.id)) return;
+      realtimeSeen.current.add(event.id);
+      if (realtimeSeen.current.size > 500) {
+        realtimeSeen.current = new Set(Array.from(realtimeSeen.current).slice(-250));
+      }
+      if (event.sequence <= realtimeSequence.current) return;
+      if (event.sequence > realtimeSequence.current + 1 && realtimeSequence.current > 0) {
+        setRealtimeStatus('reconnecting');
+        await reconnectSnapshot();
+        return;
+      }
+      realtimeSequence.current = event.sequence;
+
+      if (
+        event.type === 'ADVENTURE_SNAPSHOT' ||
+        event.type === 'ADVENTURE_ACTION' ||
+        event.type === 'ADVENTURE_ENDED'
+      ) {
+        const next = event.payload.adventure;
+        if (isAdventureState(next)) applySnapshot(next);
+      }
+      if (
+        event.type === 'CAMPAIGN_PARTICIPANT_JOINED' ||
+        event.type === 'CAMPAIGN_PARTICIPANT_REMOVED' ||
+        event.type === 'CAMPAIGN_ROSTER_UPDATED'
+      ) {
+        void loadCampaignMembers();
+      }
+      if (
+        event.type === 'COMBAT_STARTED' ||
+        event.type === 'COMBAT_TURN_ADVANCED' ||
+        event.type === 'COMBAT_ACTION'
+      ) {
+        const nextCombat = event.payload.combat;
+        if (isCombatState(nextCombat)) setCombat(nextCombat);
+        const nextAdventure = event.payload.adventure;
+        if (isAdventureState(nextAdventure)) applySnapshot(nextAdventure);
+      }
+      if (event.type === 'COMBAT_ENDED') {
+        setCombat(undefined);
+        void loadCombat();
+      }
+    }
+
+    async function reconnectSnapshot(): Promise<void> {
+      try {
+        const response = await apiFetch(
+          `/api/adventures/${encodeURIComponent(adventure.session.id)}`,
+        );
+        const body = await readResponse<{ adventure: AdventureState }>(response);
+        applySnapshot(body.adventure);
+        void loadCampaignMembers();
+        setRealtimeStatus('connected');
+      } catch {
+        setRealtimeStatus('reconnecting');
+      }
+    }
+
+    void connect();
+    return () => {
+      stopped = true;
+      abortController.abort();
+      if (realtimeReconnectTimer.current) {
+        window.clearTimeout(realtimeReconnectTimer.current);
+      }
+    };
+  }, [adventure.campaign.id, adventure.session.id]);
 
   useEffect(() => {
     historyEnd.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -34,7 +216,7 @@ export default function AdventureGame({
   async function sendAction(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
     const playerAction = action.trim();
-    if (!playerAction || sending || adventure.session.status !== 'ACTIVE') {
+    if (!playerAction || !selectedCharacterId || sending || adventure.session.status !== 'ACTIVE') {
       return;
     }
 
@@ -46,7 +228,7 @@ export default function AdventureGame({
         {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ action: playerAction }),
+          body: JSON.stringify({ action: playerAction, combatantId: selectedCharacterId }),
         },
       );
       const body = await readResponse<{ adventure: AdventureState }>(response);
@@ -78,10 +260,288 @@ export default function AdventureGame({
     }
   }
 
+  async function loadCombat(): Promise<void> {
+    setCombatLoading(true);
+    try {
+      const response = await apiFetch(
+        `/api/adventures/${encodeURIComponent(adventure.session.id)}/combat`,
+      );
+      const body = await readResponse<{ combat: CombatState | null }>(response);
+      setCombat(body.combat ?? undefined);
+    } catch {
+      setCombat(undefined);
+    } finally {
+      setCombatLoading(false);
+    }
+  }
+
+  async function startCombat(): Promise<void> {
+    setCombatLoading(true);
+    setError(undefined);
+    try {
+      const response = await apiFetch(
+        `/api/adventures/${encodeURIComponent(adventure.session.id)}/combat/start`,
+        { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' },
+      );
+      const body = await readResponse<{ combat: CombatState }>(response);
+      setCombat(body.combat);
+    } catch (combatError) {
+      setError(combatError instanceof Error ? combatError.message : 'Não foi possível iniciar o combate.');
+    } finally {
+      setCombatLoading(false);
+    }
+  }
+
+  async function advanceCombat(): Promise<void> {
+    setCombatLoading(true);
+    setError(undefined);
+    try {
+      const response = await apiFetch(
+        `/api/adventures/${encodeURIComponent(adventure.session.id)}/combat/advance`,
+        { method: 'POST' },
+      );
+      const body = await readResponse<{ combat: CombatState }>(response);
+      setCombat(body.combat);
+    } catch (combatError) {
+      setError(combatError instanceof Error ? combatError.message : 'Não foi possível avançar o turno.');
+    } finally {
+      setCombatLoading(false);
+    }
+  }
+
+  async function endCombat(): Promise<void> {
+    setCombatLoading(true);
+    setError(undefined);
+    try {
+      const response = await apiFetch(
+        `/api/adventures/${encodeURIComponent(adventure.session.id)}/combat/end`,
+        { method: 'POST' },
+      );
+      await readResponse<{ combat: CombatState }>(response);
+      setCombat(undefined);
+    } catch (combatError) {
+      setError(combatError instanceof Error ? combatError.message : 'Não foi possível encerrar o combate.');
+    } finally {
+      setCombatLoading(false);
+    }
+  }
+
+  async function loadCampaignMembers(): Promise<void> {
+    setLoadingMembers(true);
+    setMemberError(undefined);
+    try {
+      const [rosterResponse, charactersResponse] = await Promise.all([
+        apiFetch(`/api/campaigns/${encodeURIComponent(adventure.campaign.id)}/roster`),
+        apiFetch('/api/characters'),
+      ]);
+      const rosterBody = await readResponse<{ roster: CampaignRosterView }>(rosterResponse);
+      const charactersBody = await readResponse<{ characters: AdventureState['character'][] }>(charactersResponse);
+      setRoster(rosterBody.roster);
+      setParticipants(rosterBody.roster.participants);
+      setAvailableCharacters(charactersBody.characters);
+      setAssignmentDraft((current) => Object.fromEntries(
+        rosterBody.roster.characters.map(({ character, controller }) => [
+          character.id,
+          rosterBody.roster.participants.some(
+            (participant) => participant.id === current[character.id],
+          )
+            ? current[character.id]
+            : rosterBody.roster.participants.some(
+                (participant) => participant.id === controller?.participantId,
+              )
+              ? controller?.participantId ?? ''
+              : '',
+        ]),
+      ));
+      setCharacterToAttach((current) =>
+        charactersBody.characters.some((character) => character.id === current)
+          ? current
+          : charactersBody.characters[0]?.id ?? '',
+      );
+      if (rosterBody.roster.participants.find((participant) => participant.userId === currentUserId)?.role === 'LEADER') {
+        const inviteResponse = await apiFetch(
+          `/api/campaigns/${encodeURIComponent(adventure.campaign.id)}/invites`,
+        );
+        const inviteBody = await readResponse<{ invites: CampaignInviteView[] }>(inviteResponse);
+        setInvites(inviteBody.invites);
+      } else {
+        setInvites([]);
+      }
+    } catch (loadError) {
+      setMemberError(loadError instanceof Error ? loadError.message : 'Não foi possível carregar os participantes.');
+    } finally {
+      setLoadingMembers(false);
+    }
+  }
+
+  async function createInvite(): Promise<void> {
+    if (creatingInvite || !isLeader) {
+      return;
+    }
+    setCreatingInvite(true);
+    setMemberError(undefined);
+    try {
+      const response = await apiFetch(
+        `/api/campaigns/${encodeURIComponent(adventure.campaign.id)}/invites`,
+        { method: 'POST' },
+      );
+      const body = await readResponse<{ token: string; invite: CampaignInviteView }>(response);
+      const url = new URL(window.location.href);
+      url.hash = `invite=${encodeURIComponent(body.token)}`;
+      setInviteLink(url.toString());
+      setInviteCopied(false);
+      await loadCampaignMembers();
+    } catch (createError) {
+      setMemberError(createError instanceof Error ? createError.message : 'Não foi possível criar o convite.');
+    } finally {
+      setCreatingInvite(false);
+    }
+  }
+
+  async function copyInviteLink(): Promise<void> {
+    if (!inviteLink) {
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(inviteLink);
+      setInviteCopied(true);
+      setMemberError(undefined);
+    } catch {
+      setMemberError('Não foi possível copiar automaticamente. Selecione e copie o link exibido.');
+    }
+  }
+
+  function scrollToRoster(): void {
+    document.getElementById('campaign-roster')?.scrollIntoView({
+      behavior: 'smooth',
+      block: 'start',
+    });
+  }
+
+  async function attachCharacter(): Promise<void> {
+    if (!characterToAttach) {
+      return;
+    }
+    setMemberError(undefined);
+    try {
+      await readResponse(await apiFetch(
+        `/api/campaigns/${encodeURIComponent(adventure.campaign.id)}/characters`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ characterId: characterToAttach }),
+        },
+      ));
+      const adventureResponse = await apiFetch(
+        `/api/adventures/${encodeURIComponent(adventure.session.id)}`,
+      );
+      const body = await readResponse<{ adventure: AdventureState }>(adventureResponse);
+      setAdventure(body.adventure);
+      onUpdate(body.adventure);
+      await loadCampaignMembers();
+    } catch (attachError) {
+      setMemberError(attachError instanceof Error ? attachError.message : 'Não foi possível adicionar a ficha.');
+    }
+  }
+
+  async function confirmRoster(): Promise<void> {
+    if (!roster || roster.finalizedAt || !isLeader) {
+      return;
+    }
+    const assignments = roster.characters.map(({ character }) => ({
+      combatantId: character.id,
+      participantId: assignmentDraft[character.id] ?? '',
+    }));
+    if (assignments.some((assignment) => !assignment.participantId)) {
+      setMemberError('Atribua todas as fichas antes de confirmar.');
+      return;
+    }
+    if (!window.confirm('Confirmar a distribuição? Ela não poderá ser alterada depois.')) {
+      return;
+    }
+
+    setSavingRoster(true);
+    setMemberError(undefined);
+    try {
+      const response = await apiFetch(
+        `/api/campaigns/${encodeURIComponent(adventure.campaign.id)}/roster`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ assignments }),
+        },
+      );
+      const body = await readResponse<{ roster: CampaignRosterView }>(response);
+      setRoster(body.roster);
+      setParticipants(body.roster.participants);
+    } catch (configureError) {
+      setMemberError(configureError instanceof Error ? configureError.message : 'Não foi possível confirmar a distribuição.');
+      await loadCampaignMembers();
+    } finally {
+      setSavingRoster(false);
+    }
+  }
+
+  async function cancelInvite(inviteId: string): Promise<void> {
+    setMemberError(undefined);
+    try {
+      const response = await apiFetch(
+        `/api/campaigns/${encodeURIComponent(adventure.campaign.id)}/invites/${encodeURIComponent(inviteId)}`,
+        { method: 'DELETE' },
+      );
+      await readResponse<{ invite: CampaignInviteView }>(response);
+      await loadCampaignMembers();
+    } catch (cancelError) {
+      setMemberError(cancelError instanceof Error ? cancelError.message : 'Não foi possível cancelar o convite.');
+    }
+  }
+
+  async function removeParticipant(participantId: string): Promise<void> {
+    setMemberError(undefined);
+    try {
+      const response = await apiFetch(
+        `/api/campaigns/${encodeURIComponent(adventure.campaign.id)}/participants/${encodeURIComponent(participantId)}`,
+        { method: 'DELETE' },
+      );
+      await readResponse<{ participant: CampaignParticipantView }>(response);
+      await loadCampaignMembers();
+    } catch (removeError) {
+      setMemberError(removeError instanceof Error ? removeError.message : 'Não foi possível remover o participante.');
+    }
+  }
+
   const hpPercent = Math.max(
     0,
-    Math.min(100, (adventure.character.currentHp / adventure.character.maxHp) * 100),
+    Math.min(
+      100,
+      ((adventure.combatants.find((character) => character.id === selectedCharacterId)?.currentHp ??
+        adventure.character.currentHp) /
+        (adventure.combatants.find((character) => character.id === selectedCharacterId)?.maxHp ??
+          adventure.character.maxHp)) *
+        100,
+    ),
   );
+  const isLeader = participants.some(
+    (participant) => participant.userId === currentUserId && participant.role === 'LEADER',
+  );
+  const controlledCharacters = roster?.characters.filter(({ character, controller }) =>
+    character.kind === 'PLAYER' &&
+    (isLeader || controller?.userId === currentUserId),
+  ) ?? [];
+  const activeCharacter =
+    adventure.combatants.find((character) => character.id === selectedCharacterId) ??
+    adventure.character;
+  const activeInventory = adventure.combatantInventories[selectedCharacterId] ?? adventure.inventory;
+  const selectableCharacters = combat?.status === 'ACTIVE'
+    ? adventure.combatants.filter((character) => character.id === combat.activeCombatantId)
+    : controlledCharacters.map(({ character }) => character);
+
+  useEffect(() => {
+    const allowedIds = selectableCharacters.map((character) => character.id);
+    setSelectedCharacterId((current) =>
+      allowedIds.includes(current) ? current : allowedIds[0] ?? '',
+    );
+  }, [roster, participants, currentUserId, combat?.activeCombatantId, combat?.status]);
 
   return (
     <main className="game-shell">
@@ -89,6 +549,24 @@ export default function AdventureGame({
         <button className="adventure-back" type="button" onClick={onBack}>
           ← Aventuras
         </button>
+        <span
+          className={`realtime-status realtime-status-${realtimeStatus}`}
+          role="status"
+          title={
+            realtimeStatus === 'connected'
+              ? 'Sincronização em tempo real ativa'
+              : realtimeStatus === 'reconnecting'
+                ? 'Reconectando a sincronização'
+                : 'Conectando à sincronização'
+          }
+        >
+          <span aria-hidden="true" />
+          {realtimeStatus === 'connected'
+            ? 'Sincronizado'
+            : realtimeStatus === 'reconnecting'
+              ? 'Reconectando'
+              : 'Conectando'}
+        </span>
         <div className="game-title">
           <span className="adventure-brand">MESTRE DE BOLSO</span>
           <strong>{adventure.campaign.name}</strong>
@@ -97,7 +575,11 @@ export default function AdventureGame({
           className="game-end-button"
           type="button"
           onClick={() => void endAdventure()}
-          disabled={ending || adventure.session.status === 'ENDED'}
+          disabled={
+            ending ||
+            adventure.session.status === 'ENDED' ||
+            participants.find((participant) => participant.userId === currentUserId)?.role !== 'LEADER'
+          }
         >
           {adventure.session.status === 'ENDED' ? 'Aventura encerrada' : ending ? 'Encerrando…' : 'Encerrar'}
         </button>
@@ -107,17 +589,17 @@ export default function AdventureGame({
       <section className="game-statusbar">
         <div className="game-hero">
           <span className="game-avatar" aria-hidden="true">
-            {adventure.character.name.slice(0, 1).toLocaleUpperCase()}
+            {activeCharacter.name.slice(0, 1).toLocaleUpperCase()}
           </span>
           <span className="game-hero-name">
-            <strong>{adventure.character.name}</strong>
-            <small>Nível {adventure.character.level} · Defesa {adventure.character.defense}</small>
+            <strong>{activeCharacter.name}</strong>
+            <small>Nível {activeCharacter.level} · Defesa {activeCharacter.defense}</small>
           </span>
         </div>
-        <div className="game-hp" aria-label={`HP ${adventure.character.currentHp} de ${adventure.character.maxHp}`}>
+        <div className="game-hp" aria-label={`HP ${activeCharacter.currentHp} de ${activeCharacter.maxHp}`}>
           <span>
             <strong>HP</strong>
-            {adventure.character.currentHp} / {adventure.character.maxHp}
+            {activeCharacter.currentHp} / {activeCharacter.maxHp}
           </span>
           <div className="hp-track">
             <span style={{ width: `${hpPercent}%` }} />
@@ -146,6 +628,186 @@ export default function AdventureGame({
           Esta aventura está em memória temporária. Configure Supabase para preservá-la após reiniciar o servidor.
         </p>
       )}
+      <section className="combat-panel" aria-label="Sistema de combate">
+        <div className="combat-panel-heading">
+          <div>
+            <span className="adventure-kicker">COMBATE</span>
+            <h2>{combat?.status === 'ACTIVE' ? `Rodada ${combat.round}` : 'Modo narrativo livre'}</h2>
+          </div>
+          {isLeader && (
+            <div className="combat-admin-actions">
+              {combat?.status !== 'ACTIVE' ? (
+                <button
+                  className="adventure-primary"
+                  type="button"
+                  onClick={() => void startCombat()}
+                  disabled={combatLoading || adventure.session.status !== 'ACTIVE'}
+                >
+                  Iniciar combate
+                </button>
+              ) : (
+                <>
+                  <button
+                    className="adventure-secondary"
+                    type="button"
+                    onClick={() => void advanceCombat()}
+                    disabled={combatLoading}
+                  >
+                    Avançar turno
+                  </button>
+                  <button
+                    className="adventure-secondary"
+                    type="button"
+                    onClick={() => void endCombat()}
+                    disabled={combatLoading}
+                  >
+                    Encerrar combate
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+        </div>
+
+        {combat?.status === 'ACTIVE' && (
+          <>
+            <div className="initiative-order">
+              {combat.initiativeOrder.map((combatantId, index) => {
+                const combatant = combat.combatants.find((item) => item.id === combatantId);
+                if (!combatant) return null;
+                const controller = participants.find(
+                  (participant) => participant.userId === combatant.controllerUserId,
+                );
+                return (
+                  <div
+                    key={combatant.id}
+                    className={`initiative-combatant${combatant.id === combat.activeCombatantId ? ' is-active' : ''}`}
+                  >
+                    <span className="initiative-position">{index + 1}</span>
+                    <div>
+                      <strong>{combatant.name}</strong>
+                      <small>
+                        {combatant.status === 'DEAD'
+                          ? 'Morto'
+                          : combatant.status === 'INCAPACITATED'
+                            ? 'Incapacitado'
+                            : combatant.kind === 'PLAYER'
+                              ? controller ? `Controlado por jogador ${controller.userId.slice(0, 8)}`
+                                : 'Ficha sem controlador'
+                              : combatant.kind === 'NPC' ? 'NPC · Liderança necessária'
+                                : 'Criatura · Liderança necessária'}
+                      </small>
+                    </div>
+                    <div className="initiative-hp">
+                      <span>INIT {combatant.initiative}</span>
+                      <strong>{combatant.currentHp}/{combatant.maxHp} HP</strong>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="combat-turn-footer">
+              {(() => {
+                const active = combat.combatants.find((item) => item.id === combat.activeCombatantId);
+                if (!active) return <strong>Nenhum combatente ativo.</strong>;
+                const canAct = active.kind !== 'PLAYER'
+                  ? isLeader
+                  : isLeader || active.controllerUserId === currentUserId;
+                return (
+                  <>
+                    <strong>Agindo agora: {active.name}</strong>
+                    {active.kind === 'PLAYER' && (
+                      <button
+                        type="button"
+                        className="adventure-secondary"
+                        onClick={() => void advanceCombat()}
+                        disabled={combatLoading || !canAct}
+                        title={!canAct ? 'Somente o jogador controlador ou o líder pode avançar.' : undefined}
+                      >
+                        Encerrar turno
+                      </button>
+                    )}
+                  </>
+                );
+              })()}
+            </div>
+
+            {combat.history.length > 0 && (
+              <div className="combat-history">
+                <strong>Histórico da rodada</strong>
+                {combat.history.slice(-8).reverse().map((entry) => (
+                  <p key={entry.id}>
+                    <span>R{entry.round} · {entry.combatantName}</span> {entry.action}
+                  </p>
+                ))}
+              </div>
+            )}
+          </>
+        )}
+      </section>
+      <section className="campaign-preparation" aria-labelledby="campaign-preparation-title">
+        <div className="campaign-preparation-copy">
+          <span className="adventure-step-label">JOGUE COM SEU GRUPO</span>
+          <h2 id="campaign-preparation-title">
+            {roster?.finalizedAt ? 'Grupo da campanha' : 'Prepare o grupo'}
+          </h2>
+          <p>
+            {roster?.finalizedAt
+              ? `${participants.length} participante(s) · ${roster.characters.length} ficha(s) distribuída(s).`
+              : 'Convide os jogadores e adicione as fichas de cada participante antes de confirmar a distribuição.'}
+          </p>
+        </div>
+        <div className="campaign-preparation-actions">
+          {!roster?.finalizedAt && (
+            <button
+              className="adventure-primary"
+              type="button"
+              onClick={() => void createInvite()}
+              disabled={!isLeader || creatingInvite}
+              title={!isLeader ? 'Somente o líder pode convidar jogadores.' : undefined}
+            >
+              {creatingInvite ? 'Criando convite…' : 'Convidar jogadores'}
+            </button>
+          )}
+          {!roster?.finalizedAt && (
+            <button className="adventure-secondary" type="button" onClick={scrollToRoster}>
+              Adicionar fichas
+            </button>
+          )}
+          {roster?.finalizedAt && (
+            <button className="adventure-secondary" type="button" onClick={scrollToRoster}>
+              Ver fichas e participantes
+            </button>
+          )}
+        </div>
+        {inviteLink && !roster?.finalizedAt && (
+          <div className="campaign-invite-share">
+            <label className="adventure-field" htmlFor="campaign-invite-link">
+              Link de convite · válido por 7 dias e para um jogador
+              <input
+                id="campaign-invite-link"
+                readOnly
+                value={inviteLink}
+                onFocus={(event) => event.currentTarget.select()}
+              />
+            </label>
+            <button
+              className="adventure-secondary"
+              type="button"
+              onClick={() => void copyInviteLink()}
+            >
+              {inviteCopied ? 'Link copiado' : 'Copiar link'}
+            </button>
+          </div>
+        )}
+        {memberError && <p className="adventure-error" role="alert">{memberError}</p>}
+        {roster && !roster.finalizedAt && (
+          <p className="campaign-setup-status" role="status">
+            {roster.characters.length} ficha(s) adicionada(s) · distribuição ainda não confirmada
+          </p>
+        )}
+      </section>
       {error && <p className="adventure-error game-error" role="alert">{error}</p>}
 
       <div className="game-layout">
@@ -168,12 +830,18 @@ export default function AdventureGame({
               >
                 <span className="message-avatar" aria-hidden="true">
                   {message.role === 'PLAYER'
-                    ? adventure.character.name.slice(0, 1).toLocaleUpperCase()
+                    ? (adventure.combatants.find(
+                        (combatant) => combatant.id === message.actorCombatantId,
+                      )?.name ?? '♙').slice(0, 1).toLocaleUpperCase()
                     : '✦'}
                 </span>
                 <div className="message-content">
                   <span className="message-speaker">
-                    {message.role === 'PLAYER' ? adventure.character.name : 'Mestre'}
+                    {message.role === 'PLAYER'
+                      ? adventure.combatants.find(
+                          (combatant) => combatant.id === message.actorCombatantId,
+                        )?.name ?? 'Jogador'
+                      : 'Mestre'}
                   </span>
                   <p>{message.content}</p>
                   {message.mechanics.map((mechanic, index) => (
@@ -194,8 +862,19 @@ export default function AdventureGame({
             <div ref={historyEnd} />
           </div>
 
-          {adventure.session.status === 'ACTIVE' ? (
+          {adventure.session.status === 'ACTIVE' && selectableCharacters.length > 0 ? (
             <form className="action-composer" onSubmit={(event) => void sendAction(event)}>
+              <label htmlFor="active-character">Personagem que age</label>
+              <select
+                id="active-character"
+                value={selectedCharacterId}
+                onChange={(event) => setSelectedCharacterId(event.target.value)}
+                disabled={sending}
+              >
+                {selectableCharacters.map((character) => (
+                  <option key={character.id} value={character.id}>{character.name}</option>
+                ))}
+              </select>
               <label htmlFor="player-action">O que você faz?</label>
               <textarea
                 id="player-action"
@@ -211,13 +890,22 @@ export default function AdventureGame({
                 <button
                   className="adventure-primary"
                   type="submit"
-                  disabled={sending || action.trim().length === 0}
+                  disabled={sending || action.trim().length === 0 || !selectedCharacterId}
                 >
                   {sending ? 'Aguarde…' : 'Enviar ação'}
                   <span aria-hidden="true">→</span>
                 </button>
               </div>
             </form>
+          ) : adventure.session.status === 'ACTIVE' ? (
+            <div className="adventure-ended">
+              <strong>{loadingMembers ? 'Carregando suas fichas…' : 'Nenhuma ficha sob seu controle.'}</strong>
+              <p>
+                {isLeader
+                  ? 'Adicione uma ficha à campanha para continuar.'
+                  : 'Aguarde o líder concluir a distribuição das fichas.'}
+              </p>
+            </div>
           ) : (
             <div className="adventure-ended">
               <strong>Esta jornada chegou ao fim.</strong>
@@ -242,7 +930,7 @@ export default function AdventureGame({
                     {adventure.rules.attributes.map((attribute) => (
                       <p key={attribute.code}>
                         <span>{attribute.name}</span>
-                        <strong>{adventure.character.attributes[attribute.code] ?? 0}</strong>
+                        <strong>{activeCharacter.attributes[attribute.code] ?? 0}</strong>
                       </p>
                     ))}
                   </div>
@@ -251,14 +939,14 @@ export default function AdventureGame({
                     {adventure.rules.skills.map((skill) => (
                       <p key={skill.code}>
                         <span>{skill.name}</span>
-                        <strong>{adventure.character.skills[skill.code] ?? 0}</strong>
+                        <strong>{activeCharacter.skills[skill.code] ?? 0}</strong>
                       </p>
                     ))}
                   </div>
                 </>
-              ) : adventure.inventory.length > 0 ? (
+              ) : activeInventory.length > 0 ? (
                 <ul className="inventory-list">
-                  {adventure.inventory.map((item) => (
+                  {activeInventory.map((item) => (
                     <li key={item.id}>
                       <span>{item.name}</span>
                       <strong>×{item.quantity}</strong>
@@ -287,6 +975,197 @@ export default function AdventureGame({
                 <span className="combatant-hp">{combatant.currentHp}/{combatant.maxHp}</span>
               </div>
             ))}
+          </section>
+
+          <section className="game-detail-card party-card" id="campaign-roster">
+            <div className="sidebar-card-heading">
+              <h2>Fichas da campanha</h2>
+            </div>
+            {roster?.characters.map(({ character, controller }) => {
+              const controllerParticipant = participants.find(
+                (participant) => participant.id === (
+                  controller?.participantId ?? assignmentDraft[character.id]
+                ),
+              );
+              const controllerUserId = controller?.userId ?? controllerParticipant?.userId;
+              const controllerLabel = controllerUserId
+                ? controllerUserId === currentUserId
+                  ? 'Você'
+                  : controllerParticipant
+                    ? controllerUserId.slice(0, 8)
+                    : `Participante removido · ${controllerUserId.slice(0, 8)}`
+                : 'Sem atribuição';
+              return (
+                <div className="roster-character-entry" key={character.id}>
+                  <div className="combatant-row roster-character">
+                    <span className="combatant-icon" aria-hidden="true">♙</span>
+                    <span>
+                      <strong>{character.name}</strong>
+                      <small>{controllerLabel === 'Sem atribuição' ? controllerLabel : `CONTROLADO POR ${controllerLabel}`}</small>
+                    </span>
+                    <span className="combatant-hp">{character.currentHp}/{character.maxHp}</span>
+                    <button
+                      className="roster-view-button"
+                      type="button"
+                      aria-expanded={expandedCharacterId === character.id}
+                      onClick={() => setExpandedCharacterId(
+                        expandedCharacterId === character.id ? undefined : character.id,
+                      )}
+                    >
+                      {expandedCharacterId === character.id ? 'Fechar ficha' : 'Ver ficha'}
+                    </button>
+                    {!roster.finalizedAt && isLeader && (
+                      <label className="roster-assignee">
+                        Controlador de {character.name}
+                        <select
+                          aria-label={`Controlador de ${character.name}`}
+                          value={assignmentDraft[character.id] ?? ''}
+                          onChange={(event) => setAssignmentDraft((current) => ({
+                            ...current,
+                            [character.id]: event.target.value,
+                          }))}
+                        >
+                          <option value="">Não atribuído</option>
+                          {participants.map((participant) => (
+                            <option key={participant.id} value={participant.id}>
+                              {participant.userId === currentUserId
+                                ? 'Você (líder)'
+                                : `${participant.role === 'LEADER' ? 'Líder' : 'Jogador'} · ${participant.userId.slice(0, 8)}`}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+                  </div>
+                  {expandedCharacterId === character.id && (
+                    <div className="roster-sheet-preview">
+                      <p>
+                        Nível {character.level} · Defesa {character.defense} · HP {character.currentHp}/{character.maxHp}
+                      </p>
+                      <div className="roster-stat-grid">
+                        {adventure.rules.attributes.map((attribute) => (
+                          <span key={attribute.code}>
+                            {attribute.name}<strong>{character.attributes[attribute.code] ?? 0}</strong>
+                          </span>
+                        ))}
+                      </div>
+                      <div className="roster-stat-grid roster-skill-grid">
+                        {adventure.rules.skills.map((skill) => (
+                          <span key={skill.code}>
+                            {skill.name}<strong>{character.skills[skill.code] ?? 0}</strong>
+                          </span>
+                        ))}
+                      </div>
+                      <p>
+                        Inventário: {(adventure.combatantInventories[character.id] ?? [])
+                          .map((item) => `${item.name} ×${item.quantity}`)
+                          .join(', ') || 'vazio'}
+                      </p>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+            {!roster?.finalizedAt && (
+              <>
+                <p className="roster-help">
+                  {isLeader
+                    ? 'Distribua todas as fichas antes de confirmar. A confirmação é definitiva.'
+                    : 'Você pode adicionar suas fichas antes da confirmação do líder.'}
+                </p>
+                {availableCharacters.length > 0 && (
+                  <div className="roster-add-character">
+                    <label className="adventure-field" htmlFor="character-to-attach">
+                      Adicionar uma ficha sua
+                      <select
+                        id="character-to-attach"
+                        value={characterToAttach}
+                        onChange={(event) => setCharacterToAttach(event.target.value)}
+                      >
+                        {availableCharacters.map((character) => (
+                          <option key={character.id} value={character.id}>{character.name}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <button
+                      className="adventure-link"
+                      type="button"
+                      onClick={() => void attachCharacter()}
+                      disabled={!characterToAttach}
+                    >
+                      Adicionar ficha
+                    </button>
+                  </div>
+                )}
+                <button
+                  className="adventure-secondary roster-create-character"
+                  type="button"
+                  onClick={onCreateCharacter}
+                >
+                  Criar uma nova ficha
+                </button>
+                {isLeader && (
+                  <button
+                    className="adventure-primary roster-confirm"
+                    type="button"
+                    onClick={() => void confirmRoster()}
+                    disabled={savingRoster || (roster?.characters.length ?? 0) === 0}
+                  >
+                    {savingRoster ? 'Confirmando…' : 'Confirmar distribuição'}
+                  </button>
+                )}
+              </>
+            )}
+            {roster?.finalizedAt && (
+              <p className="roster-help">
+                Distribuição confirmada em {new Date(roster.finalizedAt).toLocaleDateString()}.
+                Fichas atribuídas a você podem ser selecionadas para agir.
+              </p>
+            )}
+          </section>
+
+          <section className="game-detail-card party-card">
+            <div className="sidebar-card-heading">
+              <h2>Participantes</h2>
+              <button type="button" onClick={() => void loadCampaignMembers()} aria-label="Atualizar participantes">
+                ↻
+              </button>
+            </div>
+            {loadingMembers ? (
+              <p className="sidebar-empty">Carregando participantes…</p>
+            ) : participants.length === 0 ? (
+              <p className="sidebar-empty">Não foi possível consultar os participantes.</p>
+            ) : (
+              <>
+                {participants.map((participant) => (
+                  <div className="combatant-row" key={participant.id}>
+                    <span className="combatant-icon" aria-hidden="true">
+                      {participant.role === 'LEADER' ? '♛' : '♙'}
+                    </span>
+                    <span>
+                      <strong>{participant.userId === currentUserId ? 'Você' : participant.userId.slice(0, 8)}</strong>
+                      <small>{participant.role === 'LEADER' ? 'LÍDER' : 'JOGADOR'}</small>
+                    </span>
+                    {participants.some((item) => item.userId === currentUserId && item.role === 'LEADER') &&
+                      participant.role !== 'LEADER' && (
+                        <button
+                          className="member-remove-button"
+                          type="button"
+                          onClick={() => void removeParticipant(participant.id)}
+                        >
+                          Remover
+                        </button>
+                      )}
+                  </div>
+                ))}
+                {isLeader && invites.filter((invite) => invite.status === 'PENDING').map((invite) => (
+                  <div className="invite-row" key={invite.id}>
+                    <span>Convite pendente · expira em {new Date(invite.expiresAt).toLocaleDateString()}</span>
+                    <button type="button" onClick={() => void cancelInvite(invite.id)}>Cancelar</button>
+                  </div>
+                ))}
+              </>
+            )}
           </section>
 
           <section className="game-detail-card events-card">
@@ -381,6 +1260,47 @@ async function readResponse<T>(response: Response): Promise<T> {
     throw new Error(message);
   }
   return body as T;
+}
+
+function parseSseEvents(chunk: string): RealtimeEvent[] {
+  const events: RealtimeEvent[] = [];
+  for (const line of chunk.split('\n')) {
+    if (!line.startsWith('data: ')) continue;
+    try {
+      const event = JSON.parse(line.slice(6)) as RealtimeEvent;
+      if (
+        typeof event.id === 'string' &&
+        typeof event.campaignId === 'string' &&
+        typeof event.sequence === 'number' &&
+        isRecord(event.payload)
+      ) {
+        events.push(event);
+      }
+    } catch {
+      // A reconexão e o snapshot posterior restauram consistência.
+    }
+  }
+  return events;
+}
+
+function isAdventureState(value: unknown): value is AdventureState {
+  return (
+    isRecord(value) &&
+    isRecord(value.campaign) &&
+    isRecord(value.session) &&
+    Array.isArray(value.messages) &&
+    Array.isArray(value.combatants)
+  );
+}
+
+function isCombatState(value: unknown): value is CombatState {
+  return (
+    isRecord(value) &&
+    typeof value.id === 'string' &&
+    typeof value.round === 'number' &&
+    Array.isArray(value.combatants) &&
+    Array.isArray(value.initiativeOrder)
+  );
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

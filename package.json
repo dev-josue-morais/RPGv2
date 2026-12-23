@@ -11,7 +11,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.server.json && tsc --noEmit -p tsconfig.vite.json && tsc --noEmit -p tsconfig.scripts.json",
     "build": "npm run db:generate && npm run typecheck && tsc -p tsconfig.server.json && vite build",
     "start": "node dist/server/index.js",
-    "test": "npm run db:generate && tsx --test src/server/auth.test.ts src/server/game/engine.test.ts src/server/game/api.test.ts src/server/game/ai-provider.test.ts src/server/game/adventure.test.ts",
+    "test": "npm run db:generate && tsx --test src/server/auth.test.ts src/server/game/engine.test.ts src/server/game/api.test.ts src/server/game/ai-provider.test.ts src/server/game/adventure.test.ts src/server/game/campaign-service.test.ts src/server/game/realtime.test.ts src/server/game/combat.test.ts",
     "db:generate": "prisma generate",
     "db:seed": "prisma db seed"
   },

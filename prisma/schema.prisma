@@ -18,9 +18,31 @@ enum AdventureStatus {
   ENDED
 }
 
+enum AdventureCombatStatus {
+  ACTIVE
+  ENDED
+}
+
 enum AdventureMessageRole {
   PLAYER
   GM
+}
+
+enum CampaignParticipantRole {
+  LEADER
+  PLAYER
+}
+
+enum CampaignParticipantStatus {
+  ACTIVE
+  REMOVED
+}
+
+enum CampaignInviteStatus {
+  PENDING
+  USED
+  EXPIRED
+  CANCELLED
 }
 
 model RuleSet {
@@ -126,16 +148,21 @@ model RuleSetWeapon {
 }
 
 model Campaign {
-  id         String             @id @default(cuid())
-  name       String
-  ruleSetId  String
-  ownerId    String?
-  createdAt  DateTime           @default(now())
-  updatedAt  DateTime           @updatedAt
-  ruleSet    RuleSet            @relation(fields: [ruleSetId], references: [id], onDelete: Restrict)
-  combatants Combatant[]
-  actions    GameAction[]
-  sessions   AdventureSession[]
+  id                           String                @id @default(cuid())
+  name                         String
+  ruleSetId                    String
+  ownerId                      String
+  characterAssignmentsLockedAt DateTime?
+  createdAt                    DateTime              @default(now())
+  updatedAt                    DateTime              @updatedAt
+  ruleSet                      RuleSet               @relation(fields: [ruleSetId], references: [id], onDelete: Restrict)
+  combatants                   Combatant[]
+  actions                      GameAction[]
+  sessions                     AdventureSession[]
+  participants                 CampaignParticipant[]
+  invites                      CampaignInvite[]
+  characterAssignments         CampaignCharacterAssignment[]
+  combats                      AdventureCombat[]
 
   @@map("campaigns")
 }
@@ -161,7 +188,11 @@ model Combatant {
   inventory   AdventureInventoryItem[]
   actions     GameAction[]
   rolls       DiceRoll[]
+  adventureMessages AdventureMessage[]
+  campaignCharacterAssignments CampaignCharacterAssignment[]
+  combatActions                AdventureCombatAction[]
 
+  @@unique([id, campaignId])
   @@index([campaignId, kind])
   @@map("combatants")
 }
@@ -235,21 +266,62 @@ model AdventureSession {
   campaign     Campaign           @relation(fields: [campaignId], references: [id], onDelete: Cascade)
   messages     AdventureMessage[]
   events       StoryEvent[]
+  combats      AdventureCombat[]
 
   @@index([campaignId, status])
   @@map("adventure_sessions")
 }
 
+model AdventureCombat {
+  id               String                 @id @default(cuid())
+  sessionId        String
+  campaignId       String
+  status           AdventureCombatStatus  @default(ACTIVE)
+  round            Int                    @default(1)
+  activeCombatantId String?
+  initiativeOrder  Json
+  state            Json
+  startedAt        DateTime               @default(now())
+  updatedAt        DateTime               @updatedAt
+  endedAt          DateTime?
+  session          AdventureSession       @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  campaign         Campaign               @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  actions          AdventureCombatAction[]
+
+  @@unique([sessionId])
+  @@index([campaignId, status])
+  @@map("adventure_combats")
+}
+
+model AdventureCombatAction {
+  id           String          @id @default(cuid())
+  combatId     String
+  combatantId  String?
+  actorUserId  String
+  round        Int
+  kind         String
+  action       String          @db.Text
+  createdAt    DateTime        @default(now())
+  combat       AdventureCombat @relation(fields: [combatId], references: [id], onDelete: Cascade)
+  combatant    Combatant?      @relation(fields: [combatantId], references: [id], onDelete: SetNull)
+
+  @@index([combatId, createdAt])
+  @@map("adventure_combat_actions")
+}
+
 model AdventureMessage {
-  id        String               @id @default(cuid())
-  sessionId String
-  role      AdventureMessageRole
-  content   String               @db.Text
-  mechanics Json?
-  createdAt DateTime             @default(now())
-  session   AdventureSession     @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  id               String               @id @default(cuid())
+  sessionId        String
+  actorCombatantId String?
+  role             AdventureMessageRole
+  content          String               @db.Text
+  mechanics        Json?
+  createdAt        DateTime             @default(now())
+  session          AdventureSession     @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  actorCombatant   Combatant?           @relation(fields: [actorCombatantId], references: [id], onDelete: SetNull)
 
   @@index([sessionId, createdAt])
+  @@index([actorCombatantId])
   @@map("adventure_messages")
 }
 
@@ -276,6 +348,59 @@ model AdventureInventoryItem {
 
   @@index([combatantId])
   @@map("adventure_inventory_items")
+}
+
+model CampaignParticipant {
+  id                   String                        @id @default(cuid())
+  campaignId           String
+  userId               String
+  role                 CampaignParticipantRole
+  status               CampaignParticipantStatus     @default(ACTIVE)
+  joinedAt             DateTime                      @default(now())
+  createdAt            DateTime                      @default(now())
+  updatedAt            DateTime                      @updatedAt
+  campaign             Campaign                      @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  createdInvites       CampaignInvite[]              @relation("CampaignInviteCreator")
+  characterAssignments CampaignCharacterAssignment[]
+
+  @@unique([campaignId, userId])
+  @@unique([id, campaignId])
+  @@index([userId, status])
+  @@index([campaignId, role, status])
+  @@map("campaign_participants")
+}
+
+model CampaignCharacterAssignment {
+  id            String              @id @default(cuid())
+  campaignId    String
+  combatantId   String              @unique
+  participantId String
+  assignedAt    DateTime            @default(now())
+  campaign      Campaign            @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  combatant     Combatant           @relation(fields: [combatantId, campaignId], references: [id, campaignId], onDelete: Cascade)
+  participant   CampaignParticipant @relation(fields: [participantId, campaignId], references: [id, campaignId], onDelete: Cascade)
+
+  @@index([campaignId, participantId])
+  @@map("campaign_character_assignments")
+}
+
+model CampaignInvite {
+  id                     String               @id @default(cuid())
+  campaignId             String
+  createdByParticipantId String
+  tokenHash              String               @unique
+  status                 CampaignInviteStatus @default(PENDING)
+  createdAt              DateTime             @default(now())
+  expiresAt              DateTime
+  usedAt                 DateTime?
+  usedByUserId           String?
+  cancelledAt            DateTime?
+  campaign               Campaign             @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  createdByParticipant   CampaignParticipant  @relation("CampaignInviteCreator", fields: [createdByParticipantId], references: [id], onDelete: Restrict)
+
+  @@index([campaignId, status, createdAt])
+  @@index([expiresAt, status])
+  @@map("campaign_invites")
 }
 
 model AiUsageCounter {

@@ -21,10 +21,15 @@ import {
 } from './game/ai-provider.js';
 import {
   createGameRepository,
+  CampaignAccessError,
   MissingDefaultRulesError,
   type GameRepository,
 } from './game/repository.js';
+import { CampaignService } from './game/campaign-service.js';
 import { validateCharacterDraft } from '../shared/game/characters.js';
+import { Prisma } from '../generated/prisma/client.js';
+import { CampaignRealtime } from './game/realtime.js';
+import { CombatService } from './game/combat-service.js';
 
 export function createApp(
   options: {
@@ -42,8 +47,11 @@ export function createApp(
     repository,
     options.aiProvider ?? createAiProviderFromEnvironment(),
   );
+  const campaigns = new CampaignService(repository);
   const verifyAuth = options.authVerifier ?? createSupabaseAuthVerifier();
   const aiRequestTimes = new Map<string, number[]>();
+  const realtime = new CampaignRealtime();
+  const combats = new CombatService(repository);
 
   app.disable('x-powered-by');
   app.use(express.json({ limit: '32kb' }));
@@ -127,6 +135,139 @@ export function createApp(
     });
   });
 
+  app.get('/api/campaigns/:campaignId/participants', async (request, response) => {
+    response.json({
+      participants: await campaigns.listParticipants(
+        request.params.campaignId,
+        authenticatedUserId(response),
+      ),
+    });
+  });
+
+  app.get('/api/campaigns/:campaignId/events', async (request, response) => {
+    const campaignId = request.params.campaignId;
+    const userId = authenticatedUserId(response);
+    const participant = await repository.getCampaignParticipant(campaignId, userId);
+    if (!participant || participant.status !== 'ACTIVE') {
+      response.status(404).json({ error: 'Você não participa desta campanha.' });
+      return;
+    }
+
+    const unsubscribe = realtime.subscribe(campaignId, userId, response);
+    const heartbeat = setInterval(() => {
+      if (!response.writableEnded) response.write(': heartbeat\n\n');
+    }, 20_000);
+    request.on('close', () => {
+      clearInterval(heartbeat);
+      unsubscribe();
+    });
+  });
+
+  app.post('/api/campaigns/:campaignId/invites', async (request, response) => {
+    const result = await campaigns.createInvite(
+      request.params.campaignId,
+      authenticatedUserId(response),
+    );
+    response.status(201).json(result);
+  });
+
+  app.get('/api/campaigns/:campaignId/invites', async (request, response) => {
+    response.json({
+      invites: await campaigns.listInvites(
+        request.params.campaignId,
+        authenticatedUserId(response),
+      ),
+    });
+  });
+
+  app.delete('/api/campaigns/:campaignId/invites/:inviteId', async (request, response) => {
+    response.json({
+      invite: await campaigns.cancelInvite(
+        request.params.campaignId,
+        request.params.inviteId,
+        authenticatedUserId(response),
+      ),
+    });
+  });
+
+  app.delete('/api/campaigns/:campaignId/participants/:participantId', async (request, response) => {
+    const participant = await campaigns.removeParticipant(
+      request.params.campaignId,
+      request.params.participantId,
+      authenticatedUserId(response),
+    );
+    realtime.disconnectUser(request.params.campaignId, participant.userId);
+    realtime.publish(
+      request.params.campaignId,
+      'CAMPAIGN_PARTICIPANT_REMOVED',
+      { participant },
+    );
+    response.json({ participant });
+  });
+
+  app.get('/api/campaigns/:campaignId/roster', async (request, response) => {
+    response.json({
+      roster: await campaigns.getRoster(
+        request.params.campaignId,
+        authenticatedUserId(response),
+      ),
+    });
+  });
+
+  app.post('/api/campaigns/:campaignId/characters', async (request, response) => {
+    if (!isRecord(request.body) || typeof request.body.characterId !== 'string') {
+      response.status(400).json({ error: 'Selecione uma ficha disponível.' });
+      return;
+    }
+    const character = await campaigns.attachCharacter(
+      request.params.campaignId,
+      request.body.characterId,
+      authenticatedUserId(response),
+    );
+    realtime.publish(
+      request.params.campaignId,
+      'CAMPAIGN_ROSTER_UPDATED',
+      { character },
+    );
+    response.status(201).json({ character });
+  });
+
+  app.post('/api/campaigns/:campaignId/roster', async (request, response) => {
+    const assignments = readRosterAssignments(request.body);
+    if (!assignments) {
+      response.status(400).json({ error: 'Informe a distribuição completa das fichas.' });
+      return;
+    }
+    const roster = await campaigns.configureRoster(
+      request.params.campaignId,
+      authenticatedUserId(response),
+      assignments,
+    );
+    realtime.publish(
+      request.params.campaignId,
+      'CAMPAIGN_ROSTER_UPDATED',
+      { roster },
+    );
+    response.json({ roster });
+  });
+
+  app.post('/api/campaign-invites/accept', async (request, response) => {
+    if (!isRecord(request.body) || typeof request.body.token !== 'string') {
+      response.status(400).json({ error: 'Informe o código do convite.' });
+      return;
+    }
+    const campaign = await campaigns.acceptInvite(
+      request.body.token,
+      authenticatedUserId(response),
+    );
+    realtime.publish(
+      campaign.campaignId,
+      'CAMPAIGN_PARTICIPANT_JOINED',
+      { participant: campaign.participant },
+    );
+    response.json({ campaign });
+  });
+
   app.post('/api/adventures', async (request, response) => {
     const input = readAdventureInput(request.body);
     if (!input) {
@@ -141,6 +282,12 @@ export function createApp(
       return;
     }
     const state = await adventures.createAdventure(input, ownerId);
+    realtime.publish(
+      state.campaign.id,
+      'ADVENTURE_SNAPSHOT',
+      { adventure: state },
+      state.session.id,
+    );
     response.status(201).json({ adventure: state });
   });
 
@@ -153,10 +300,71 @@ export function createApp(
     });
   });
 
+  app.get('/api/adventures/:sessionId/combat', async (request, response) => {
+    response.json({
+      combat: await combats.getCombat(
+        request.params.sessionId,
+        authenticatedUserId(response),
+      ) ?? null,
+    });
+  });
+
+  app.post('/api/adventures/:sessionId/combat/start', async (request, response) => {
+    const manualInitiatives: Record<string, number> = {};
+    if (isRecord(request.body) && isRecord(request.body.manualInitiatives)) {
+      for (const [combatantId, value] of Object.entries(request.body.manualInitiatives)) {
+        if (typeof value === 'number' && Number.isInteger(value)) {
+          manualInitiatives[combatantId] = value;
+        }
+      }
+    }
+    const combat = await combats.startCombat(
+      request.params.sessionId,
+      authenticatedUserId(response),
+      manualInitiatives,
+    );
+    realtime.publish(
+      combat.campaignId,
+      'COMBAT_STARTED',
+      { combat },
+      combat.adventureId,
+    );
+    response.status(201).json({ combat });
+  });
+
+  app.post('/api/adventures/:sessionId/combat/advance', async (request, response) => {
+    const combat = await combats.advanceTurn(
+      request.params.sessionId,
+      authenticatedUserId(response),
+    );
+    realtime.publish(
+      combat.campaignId,
+      'COMBAT_TURN_ADVANCED',
+      { combat },
+      combat.adventureId,
+    );
+    response.json({ combat });
+  });
+
+  app.post('/api/adventures/:sessionId/combat/end', async (request, response) => {
+    const combat = await combats.endCombat(
+      request.params.sessionId,
+      authenticatedUserId(response),
+    );
+    realtime.publish(
+      combat.campaignId,
+      'COMBAT_ENDED',
+      { combat },
+      combat.adventureId,
+    );
+    response.json({ combat });
+  });
+
   app.post('/api/adventures/:sessionId/actions', async (request, response) => {
     if (
       !isRecord(request.body) ||
       typeof request.body.action !== 'string' ||
+      typeof request.body.combatantId !== 'string' ||
       request.body.action.trim().length < 1 ||
       request.body.action.trim().length > 2000
     ) {
@@ -165,24 +373,69 @@ export function createApp(
     }
 
     const ownerId = authenticatedUserId(response);
+    await adventures.assertCanControlCharacter(
+      request.params.sessionId,
+      ownerId,
+      request.body.combatantId,
+    );
     if (!(await consumeAiBudget(ownerId, response, repository, aiRequestTimes))) {
       return;
+    }
+    const activeCombat = await combats.getCombat(
+      request.params.sessionId,
+      ownerId,
+    );
+    if (activeCombat?.status === 'ACTIVE') {
+      await combats.assertCanAct(
+        request.params.sessionId,
+        ownerId,
+        request.body.combatantId,
+      );
     }
     const state = await adventures.takeAction(
       request.params.sessionId,
       request.body.action,
       ownerId,
+      request.body.combatantId,
+    );
+    if (activeCombat?.status === 'ACTIVE') {
+      const combat = await combats.recordAction(
+        request.params.sessionId,
+        ownerId,
+        request.body.combatantId,
+        request.body.action,
+        Object.fromEntries(
+          state.combatants.map((combatant) => [combatant.id, combatant.currentHp]),
+        ),
+      );
+      realtime.publish(
+        combat.campaignId,
+        'COMBAT_ACTION',
+        { combat, adventure: state },
+        combat.adventureId,
+      );
+    }
+    realtime.publish(
+      state.campaign.id,
+      'ADVENTURE_ACTION',
+      { adventure: state },
+      state.session.id,
     );
     response.json({ adventure: state });
   });
 
   app.post('/api/adventures/:sessionId/end', async (request, response) => {
-    response.json({
-      adventure: await adventures.endAdventure(
-        request.params.sessionId,
-        authenticatedUserId(response),
-      ),
-    });
+    const state = await adventures.endAdventure(
+      request.params.sessionId,
+      authenticatedUserId(response),
+    );
+    realtime.publish(
+      state.campaign.id,
+      'ADVENTURE_ENDED',
+      { adventure: state },
+      state.session.id,
+    );
+    response.json({ adventure: state });
   });
 
   app.use((error: unknown, request: express.Request, response: express.Response, next: express.NextFunction) => {
@@ -195,17 +448,33 @@ export function createApp(
       response.status(503).json({ error: error.message });
       return;
     }
+    if (error instanceof CampaignAccessError) {
+      response.status(error.statusCode).json({ error: error.message });
+      return;
+    }
     if (error instanceof AuthServiceUnavailableError) {
       response.status(503).json({ error: error.message });
       return;
     }
 
     const errorName = error instanceof Error ? error.name : 'UnknownError';
-    const aiDiagnostic =
-      error instanceof InvalidAiResponseError ? `: ${error.message}` : '';
-    console.error(
-      `API ${request.method} ${request.path} falhou (${errorName}${aiDiagnostic}).`,
-    );
+    if (isPrismaKnownRequestError(error)) {
+      const diagnostic = formatPrismaDiagnostic(error);
+      console.error(
+        `API ${request.method} ${request.path} falhou (${error.name}, código ${error.code}${diagnostic}).`,
+      );
+      if (error.code === 'P2021' || error.code === 'P2022') {
+        response.status(503).json({
+          error: 'O esquema do banco está desatualizado para esta versão. Confira as migrations pendentes antes de continuar.',
+        });
+        return;
+      }
+    } else {
+      console.error(`API ${request.method} ${request.path} falhou (${errorName}).`);
+    }
+    if (error instanceof InvalidAiResponseError) {
+      console.error(`Detalhe da resposta inválida da IA: ${error.message}`);
+    }
     if (error instanceof AdventureRequestError) {
       response.status(error.statusCode).json({ error: error.message });
       return;
@@ -228,6 +497,29 @@ export function createApp(
   });
 
   return app;
+}
+
+function formatPrismaDiagnostic(
+  error: Prisma.PrismaClientKnownRequestError,
+): string {
+  const fields = ['modelName', 'table', 'column', 'constraint', 'target'] as const;
+  const details = fields.flatMap((field) => {
+    const value = error.meta?.[field];
+    if (
+      typeof value === 'string' ||
+      (Array.isArray(value) && value.every((item) => typeof item === 'string'))
+    ) {
+      return [`${field}=${Array.isArray(value) ? value.join(',') : value}`];
+    }
+    return [];
+  });
+  return details.length > 0 ? `; ${details.join('; ')}` : '';
+}
+
+function isPrismaKnownRequestError(
+  error: unknown,
+): error is Prisma.PrismaClientKnownRequestError {
+  return error instanceof Prisma.PrismaClientKnownRequestError;
 }
 
 function authenticatedUserId(response: express.Response): string {
@@ -292,6 +584,35 @@ function readAdventureInput(
     characterId: value.characterId,
     theme: value.theme,
   };
+}
+
+function readRosterAssignments(
+  value: unknown,
+): Array<{ combatantId: string; participantId: string }> | undefined {
+  if (
+    !isRecord(value) ||
+    !Array.isArray(value.assignments) ||
+    value.assignments.length === 0
+  ) {
+    return undefined;
+  }
+  const assignments: Array<{ combatantId: string; participantId: string }> = [];
+  for (const assignment of value.assignments) {
+    if (
+      !isRecord(assignment) ||
+      typeof assignment.combatantId !== 'string' ||
+      typeof assignment.participantId !== 'string' ||
+      assignment.combatantId.length === 0 ||
+      assignment.participantId.length === 0
+    ) {
+      return undefined;
+    }
+    assignments.push({
+      combatantId: assignment.combatantId,
+      participantId: assignment.participantId,
+    });
+  }
+  return assignments;
 }
 
 function readCharacterDraft(value: unknown): CharacterDraft | undefined {

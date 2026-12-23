@@ -1,3 +1,8 @@
+import {
+  parseSignupResponse,
+  type SignupSession,
+} from '../shared/auth-signup';
+
 const sessionStorageKey = 'mestre-de-bolso-auth';
 
 export interface AuthUser {
@@ -5,12 +10,7 @@ export interface AuthUser {
   email?: string;
 }
 
-interface SupabaseSession {
-  access_token: string;
-  refresh_token: string;
-  expires_at?: number;
-  user: AuthUser;
-}
+type SupabaseSession = SignupSession;
 
 interface SupabaseConfig {
   url: string;
@@ -69,14 +69,12 @@ export async function signUp(email: string, password: string): Promise<AuthUser 
   if (!response.ok) {
     throw new Error(readErrorMessage(body));
   }
-  if (isSession(body)) {
-    saveSession(body);
-    return body.user;
+  const result = parseSignupResponse(body);
+  if (result.session) {
+    saveSession(result.session);
+    return result.session.user;
   }
-  if (isRecord(body) && isRecord(body.user) && typeof body.user.id === 'string') {
-    return undefined;
-  }
-  throw new Error('O provedor retornou uma resposta de cadastro inválida.');
+  return undefined;
 }
 
 export async function signOut(): Promise<void> {

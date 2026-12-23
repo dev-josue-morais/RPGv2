@@ -5,7 +5,13 @@ import type { AddressInfo } from 'node:net';
 import { createApp } from '../app.js';
 import type { AuthVerifier } from '../auth.js';
 import { defaultRules } from '../../shared/game/rules.js';
-import { MemoryGameRepository } from './repository.js';
+import type { AiProvider } from './ai-provider.js';
+import { createPlayerCharacter } from './engine.js';
+import {
+  MemoryGameRepository,
+  type CampaignRosterView,
+} from './repository.js';
+import { Prisma } from '../../generated/prisma/client.js';
 
 const validCharacter = {
   name: 'Ayla',
@@ -37,10 +43,12 @@ async function withServer<T>(
   run: (baseUrl: string) => Promise<T>,
   repository = new MemoryGameRepository(),
   authVerifier: AuthVerifier = async () => ({ id: 'test-user' }),
+  aiProvider?: AiProvider,
 ): Promise<T> {
   const server = createApp({
     repository,
     authVerifier,
+    ...(aiProvider ? { aiProvider } : {}),
   }).listen(0, '127.0.0.1');
   await once(server, 'listening');
   const address = server.address() as AddressInfo;
@@ -138,6 +146,216 @@ test('requires authentication and scopes characters to their owner', async () =>
     assert.equal(ownerBody.characters.length, 1);
     assert.deepEqual(otherOwnerBody.characters, []);
   }, repository, authVerifier);
+});
+
+test('campaign invites are authenticated and participant administration is leader-only', async () => {
+  const repository = new MemoryGameRepository();
+  const character = createPlayerCharacter(defaultRules, validCharacter, 'campaign-api-hero');
+  const playerCharacter = createPlayerCharacter(
+    defaultRules,
+    { ...validCharacter, name: 'Borin' },
+    'campaign-api-player-hero',
+  );
+  assert.ok(character.character);
+  assert.ok(playerCharacter.character);
+  const leaderCharacter = character.character;
+  const attachedPlayerCharacter = playerCharacter.character;
+  await repository.createCombatant(leaderCharacter, defaultRules, 'leader-user');
+  await repository.createCombatant(attachedPlayerCharacter, defaultRules, 'player-user');
+  await repository.createAdventure({
+    ownerId: 'leader-user',
+    campaignId: 'campaign-api-test',
+    sessionId: 'session-api-test',
+    campaignName: 'Campanha de teste',
+    theme: 'Aventura',
+    characterId: character.character.id,
+    rules: defaultRules,
+    playerMessage: 'Aventura iniciada',
+    openingNarration: 'A jornada começa.',
+    summary: 'A jornada começou.',
+    events: [],
+  });
+  const authVerifier: AuthVerifier = async (token) => {
+    if (token === 'leader-token') return { id: 'leader-user' };
+    if (token === 'player-token') return { id: 'player-user' };
+    return undefined;
+  };
+
+  await withServer(async (baseUrl) => {
+    const unauthenticated = await fetch(`${baseUrl}/api/campaigns/campaign-api-test/participants`);
+    assert.equal(unauthenticated.status, 401);
+
+    const createdResponse = await fetch(`${baseUrl}/api/campaigns/campaign-api-test/invites`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer leader-token' },
+    });
+    assert.equal(createdResponse.status, 201);
+    const created = await createdResponse.json();
+
+    const joinedResponse = await fetch(`${baseUrl}/api/campaign-invites/accept`, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer player-token',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ token: created.token }),
+    });
+    assert.equal(joinedResponse.status, 200);
+
+    const attachResponse = await fetch(`${baseUrl}/api/campaigns/campaign-api-test/characters`, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer player-token',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ characterId: attachedPlayerCharacter.id }),
+    });
+    assert.equal(attachResponse.status, 201);
+
+    const rosterResponse = await fetch(`${baseUrl}/api/campaigns/campaign-api-test/roster`, {
+      headers: { authorization: 'Bearer leader-token' },
+    });
+    const rosterBody = await rosterResponse.json();
+    assert.equal(rosterBody.roster.characters.length, 2);
+    const leaderParticipant = rosterBody.roster.participants.find(
+      (participant: { userId: string }) => participant.userId === 'leader-user',
+    );
+    const playerParticipant = rosterBody.roster.participants.find(
+      (participant: { userId: string }) => participant.userId === 'player-user',
+    );
+    const configureResponse = await fetch(`${baseUrl}/api/campaigns/campaign-api-test/roster`, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer leader-token',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        assignments: [
+          {
+            combatantId: leaderCharacter.id,
+            participantId: leaderParticipant.id,
+          },
+          {
+            combatantId: attachedPlayerCharacter.id,
+            participantId: playerParticipant.id,
+          },
+        ],
+      }),
+    });
+    assert.equal(configureResponse.status, 200);
+
+    const unauthorizedAction = await fetch(`${baseUrl}/api/adventures/session-api-test/actions`, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer player-token',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        action: 'Tento agir usando a ficha de outra pessoa.',
+        combatantId: leaderCharacter.id,
+      }),
+    });
+    assert.equal(unauthorizedAction.status, 403);
+
+    const playerAction = await fetch(`${baseUrl}/api/adventures/session-api-test/actions`, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer player-token',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        action: 'Borin examina a sala.',
+        combatantId: attachedPlayerCharacter.id,
+      }),
+    });
+    assert.equal(playerAction.status, 200);
+    const actionBody = await playerAction.json();
+    assert.equal(actionBody.adventure.character.id, attachedPlayerCharacter.id);
+    assert.equal(
+      actionBody.adventure.messages.at(-2).actorCombatantId,
+      attachedPlayerCharacter.id,
+    );
+
+    const forbiddenResponse = await fetch(`${baseUrl}/api/campaigns/campaign-api-test/invites`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer player-token' },
+    });
+    assert.equal(forbiddenResponse.status, 403);
+
+    const participantsResponse = await fetch(`${baseUrl}/api/campaigns/campaign-api-test/participants`, {
+      headers: { authorization: 'Bearer player-token' },
+    });
+    assert.equal(participantsResponse.status, 200);
+    const participants = await participantsResponse.json();
+    assert.equal(participants.participants.length, 2);
+
+    const lockedRosterResponse = await fetch(`${baseUrl}/api/campaigns/campaign-api-test/roster`, {
+      headers: { authorization: 'Bearer player-token' },
+    });
+    const lockedRoster = await lockedRosterResponse.json();
+    assert.ok(lockedRoster.roster.finalizedAt);
+    assert.equal(
+      lockedRoster.roster.characters.find(
+        (entry: { character: { id: string } }) => entry.character.id === attachedPlayerCharacter.id,
+      ).controller.userId,
+      'player-user',
+    );
+  }, repository, authVerifier, {
+    async complete() {
+      return JSON.stringify({
+        narration: 'Borin examina a sala com cuidado.',
+        summary: 'Borin examinou a sala.',
+        events: [],
+        mechanic: null,
+        inventoryChanges: [],
+      });
+    },
+  });
+});
+
+test('reports a stale database schema with a useful migration diagnostic', async () => {
+  class StaleSchemaRepository extends MemoryGameRepository {
+    override async getCampaignRoster(
+      _campaignId: string,
+      _userId: string,
+    ): Promise<CampaignRosterView | undefined> {
+      throw new Prisma.PrismaClientKnownRequestError(
+        'The column does not exist.',
+        {
+          code: 'P2022',
+          clientVersion: 'test',
+          meta: {
+            modelName: 'Campaign',
+            column: 'characterAssignmentsLockedAt',
+          },
+        },
+      );
+    }
+  }
+  const repository = new StaleSchemaRepository();
+  const character = createPlayerCharacter(defaultRules, validCharacter, 'stale-schema-character');
+  assert.ok(character.character);
+  await repository.createCombatant(character.character, defaultRules, 'test-user');
+  await repository.createAdventure({
+    ownerId: 'test-user',
+    campaignId: 'stale-schema-campaign',
+    sessionId: 'stale-schema-session',
+    campaignName: 'Campanha',
+    theme: 'Aventura',
+    characterId: character.character.id,
+    rules: defaultRules,
+    playerMessage: 'Início',
+    openingNarration: 'A jornada começa.',
+    summary: 'A jornada começou.',
+    events: [],
+  });
+
+  await withServer(async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/api/campaigns/stale-schema-campaign/roster`);
+    const body = await response.json();
+    assert.equal(response.status, 503);
+    assert.match(body.error, /esquema do banco está desatualizado/);
+  }, repository);
 });
 
 test('enforces a per-user daily AI quota in memory mode', async () => {

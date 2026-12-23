@@ -136,6 +136,14 @@ export class AdventureService {
     return this.repository.listAdventures(ownerId);
   }
 
+  assertCanControlCharacter(
+    sessionId: string,
+    ownerId: string,
+    combatantId: string,
+  ): Promise<void> {
+    return this.repository.assertCanControlCampaignCharacter(sessionId, ownerId, combatantId);
+  }
+
   async getAdventure(sessionId: string, ownerId: string): Promise<AdventureState> {
     const adventure = await this.repository.getAdventure(sessionId, ownerId);
     if (!adventure) {
@@ -199,7 +207,12 @@ export class AdventureService {
     return result.state;
   }
 
-  async takeAction(sessionId: string, action: string, ownerId: string): Promise<AdventureState> {
+  async takeAction(
+    sessionId: string,
+    action: string,
+    ownerId: string,
+    activeCombatantId: string,
+  ): Promise<AdventureState> {
     const playerAction = requiredInputText(action, 'A ação', 1, 2000);
     const adventure = await this.repository.getAdventure(sessionId, ownerId);
     if (!adventure) {
@@ -208,6 +221,19 @@ export class AdventureService {
     if (adventure.state.session.status !== 'ACTIVE') {
       throw new AdventureRequestError('Esta aventura já foi encerrada.', 409);
     }
+    await this.repository.assertCanControlCampaignCharacter(
+      sessionId,
+      ownerId,
+      activeCombatantId,
+    );
+    const activeCharacter = adventure.state.combatants.find(
+      (combatant) => combatant.id === activeCombatantId && combatant.kind === 'PLAYER',
+    );
+    if (!activeCharacter) {
+      throw new AdventureRequestError('A ficha selecionada não pertence à campanha.', 404);
+    }
+    adventure.state.character = activeCharacter;
+    adventure.state.inventory = adventure.state.combatantInventories[activeCombatantId] ?? [];
 
     const { plan, newCombatant, nextInventory } = await completeValidated(
       this.ai,
@@ -269,6 +295,7 @@ export class AdventureService {
       await this.repository.appendAdventureTurn({
         ownerId,
         sessionId,
+        activeCombatantId,
         rules: adventure.rules,
         playerAction,
         narration,
@@ -425,9 +452,10 @@ function buildActionPrompt(
       },
     },
     constraints: [
+      'The player-controlled character for this action is the supplied player entry; never act on behalf of another player character.',
       'Request a check only when the outcome is uncertain and consequential; select codes and difficulty from the supplied rules.',
       'Use the exact enum spelling and codes shown in the response contract, context, and rules.',
-      'For an attack, use only IDs and weapon codes supplied in context, and choose one listed distance.',
+      'For an attack, use only the selected player character as attacker, and use only IDs and weapon codes supplied in context.',
       'Use checks for uncertain actions such as convincing, searching, sneaking, or surviving danger.',
       'Never provide a die result, total, success, failure, damage, HP change, or direct stat edit.',
       'Do not use inventoryChanges for anything except a plausible item gained or consumed in the fiction.',
@@ -572,6 +600,10 @@ function validateMechanic(
       throw new InvalidAiResponseError('The AI suggested a check outside the active rule set.');
     }
     return;
+  }
+
+  if (intent.attackerId !== adventure.state.character.id) {
+    throw new InvalidAiResponseError('The AI suggested an attack from a character not selected for this action.');
   }
 
   const { state, rules } = adventure;

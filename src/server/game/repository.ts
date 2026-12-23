@@ -9,6 +9,7 @@ import type {
   AdventureListItem,
   AdventureMechanicDisplay,
   AdventureState,
+  CombatState,
   InventoryItem,
 } from '../../shared/game/adventure.js';
 import {
@@ -66,6 +67,7 @@ export interface CreateAdventureInput {
 export interface AppendAdventureTurnInput {
   ownerId: string;
   sessionId: string;
+  activeCombatantId: string;
   rules: GameRules;
   playerAction: string;
   narration: string;
@@ -76,6 +78,62 @@ export interface AppendAdventureTurnInput {
   combatantUpdates: Array<{ id: string; currentHp: number }>;
   newCombatant?: AdventureCombatantInput;
   roll?: AdventureRollInput;
+}
+
+export type CampaignRole = 'LEADER' | 'PLAYER';
+export type ParticipantStatus = 'ACTIVE' | 'REMOVED';
+export type CampaignInviteState = 'PENDING' | 'USED' | 'EXPIRED' | 'CANCELLED';
+
+export interface CampaignParticipantView {
+  id: string;
+  userId: string;
+  role: CampaignRole;
+  status: ParticipantStatus;
+  joinedAt: string;
+}
+
+export interface CampaignCharacterView {
+  character: CombatantSheet;
+  controller?: {
+    participantId: string;
+    userId: string;
+  };
+}
+
+export interface CampaignRosterView {
+  finalizedAt?: string;
+  participants: CampaignParticipantView[];
+  characters: CampaignCharacterView[];
+}
+
+export interface CampaignCharacterAssignmentInput {
+  combatantId: string;
+  participantId: string;
+}
+
+export interface CampaignInviteView {
+  id: string;
+  campaignId: string;
+  status: CampaignInviteState;
+  createdAt: string;
+  expiresAt: string;
+  usedAt?: string;
+  cancelledAt?: string;
+}
+
+export type AcceptInviteResult =
+  | { status: 'JOINED'; campaignId: string; campaignName: string; participant: CampaignParticipantView }
+  | { status: 'ALREADY_MEMBER'; campaignId: string; campaignName: string }
+  | { status: 'NOT_FOUND' | 'EXPIRED' | 'USED' | 'CANCELLED' };
+
+export class CampaignAccessError extends Error {
+  constructor(
+    message: string,
+    readonly statusCode: number,
+  ) {
+    super(message);
+    this.name = 'CampaignAccessError';
+  }
 }
 
 export interface AdventureRepositoryResult {
@@ -134,6 +192,7 @@ interface AdventureRecord {
   messages: Array<{
     id: string;
     role: 'PLAYER' | 'GM';
+    actorCombatantId: string | null;
     content: string;
     createdAt: Date;
     mechanics: Prisma.JsonValue | null;
@@ -163,6 +222,22 @@ interface AdventureListRecord {
   };
 }
 
+interface CampaignRosterRecord {
+  characterAssignmentsLockedAt: Date | null;
+  participants: Array<{
+    id: string;
+    userId: string;
+    role: CampaignRole;
+    status: ParticipantStatus;
+    joinedAt: Date;
+  }>;
+  combatants: Array<AdventureCombatantRecord & { ruleSet: RuleSetRecord }>;
+  characterAssignments: Array<{
+    combatantId: string;
+    participant: { id: string; userId: string };
+  }>;
+}
+
 export interface GameRepository {
   readonly storageMode: StorageMode;
   getDefaultRules(): Promise<GameRules>;
@@ -174,7 +249,42 @@ export interface GameRepository {
   createAdventure(input: CreateAdventureInput): Promise<AdventureRepositoryResult>;
   appendAdventureTurn(input: AppendAdventureTurnInput): Promise<AdventureRepositoryResult>;
   endAdventure(sessionId: string, ownerId: string): Promise<void>;
+  getCombat(sessionId: string, ownerId: string): Promise<CombatState | undefined>;
+  saveCombat(combat: CombatState, ownerId: string): Promise<CombatState>;
+  deleteCombat(sessionId: string, ownerId: string): Promise<void>;
   consumeAiQuota(ownerId: string, dailyLimit: number): Promise<boolean>;
+  getCampaignParticipant(campaignId: string, userId: string): Promise<CampaignParticipantView | undefined>;
+  listCampaignParticipants(campaignId: string): Promise<CampaignParticipantView[]>;
+  createCampaignInvite(
+    campaignId: string,
+    createdByUserId: string,
+    tokenHash: string,
+    expiresAt: Date,
+    now: Date,
+  ): Promise<CampaignInviteView>;
+  listCampaignInvites(campaignId: string, now: Date): Promise<CampaignInviteView[]>;
+  cancelCampaignInvite(
+    campaignId: string,
+    inviteId: string,
+    actorUserId: string,
+    now: Date,
+  ): Promise<CampaignInviteState | undefined>;
+  acceptCampaignInvite(tokenHash: string, userId: string, now: Date): Promise<AcceptInviteResult>;
+  removeCampaignParticipant(
+    campaignId: string,
+    participantId: string,
+    actorUserId: string,
+    now: Date,
+  ): Promise<CampaignParticipantView | undefined>;
+  getCampaignRoster(campaignId: string, userId: string): Promise<CampaignRosterView | undefined>;
+  attachCharacterToCampaign(campaignId: string, characterId: string, userId: string): Promise<CombatantSheet>;
+  configureCampaignRoster(
+    campaignId: string,
+    leaderUserId: string,
+    assignments: CampaignCharacterAssignmentInput[],
+    now: Date,
+  ): Promise<CampaignRosterView>;
+  assertCanControlCampaignCharacter(sessionId: string, userId: string, combatantId: string): Promise<void>;
 }
 
 export class MissingDefaultRulesError extends Error {
@@ -192,6 +302,16 @@ export class MemoryGameRepository implements GameRepository {
   private readonly characterCampaigns = new Set<string>();
   private readonly adventures = new Map<string, AdventureRepositoryResult>();
   private readonly adventureOwners = new Map<string, string>();
+  private readonly campaignParticipants = new Map<string, Map<string, CampaignParticipantView>>();
+  private readonly campaignNames = new Map<string, string>();
+  private readonly campaignCharacterAssignments = new Map<string, Map<string, string>>();
+  private readonly campaignRosterLocks = new Map<string, string>();
+  private readonly combats = new Map<string, CombatState>();
+  private readonly campaignInvites = new Map<string, {
+    view: CampaignInviteView;
+    tokenHash: string;
+    usedByUserId?: string;
+  }>();
   private readonly aiUsage = new Map<string, number>();
 
   constructor(private readonly rules: GameRules = defaultRules) {}
@@ -232,7 +352,7 @@ export class MemoryGameRepository implements GameRepository {
     return [...this.adventures.values()]
       .filter(({ state }) =>
         state.session.status === 'ACTIVE' &&
-        this.adventureOwners.get(state.session.id) === ownerId)
+        this.hasActiveParticipant(state.campaign.id, ownerId))
       .map(({ state }) => ({
         sessionId: state.session.id,
         campaignName: state.campaign.name,
@@ -246,7 +366,7 @@ export class MemoryGameRepository implements GameRepository {
 
   async getAdventure(sessionId: string, ownerId: string): Promise<AdventureRepositoryResult | undefined> {
     const result = this.adventures.get(sessionId);
-    return result && this.adventureOwners.get(sessionId) === ownerId
+    return result && this.hasActiveParticipant(result.state.campaign.id, ownerId)
       ? structuredClone(result)
       : undefined;
   }
@@ -301,8 +421,9 @@ export class MemoryGameRepository implements GameRepository {
       character: structuredClone(character),
       combatants,
       inventory: [],
+      combatantInventories: { [character.id]: [] },
       messages: [
-        createMemoryMessage('PLAYER', input.playerMessage, [], now),
+        createMemoryMessage('PLAYER', input.playerMessage, [], now, character.id),
         createMemoryMessage('GM', input.openingNarration, [], now),
       ],
       events,
@@ -313,6 +434,17 @@ export class MemoryGameRepository implements GameRepository {
     this.characterCampaigns.add(character.id);
     this.adventures.set(input.sessionId, structuredClone(result));
     this.adventureOwners.set(input.sessionId, input.ownerId);
+    this.campaignNames.set(input.campaignId, input.campaignName);
+    this.campaignParticipants.set(input.campaignId, new Map([[
+      input.ownerId,
+      {
+        id: randomUUID(),
+        userId: input.ownerId,
+        role: 'LEADER',
+        status: 'ACTIVE',
+        joinedAt: now,
+      },
+    ]]));
     return structuredClone(result);
   }
 
@@ -323,10 +455,15 @@ export class MemoryGameRepository implements GameRepository {
     if (
       !result ||
       result.state.session.status !== 'ACTIVE' ||
-      this.adventureOwners.get(input.sessionId) !== input.ownerId
+      !this.hasActiveParticipant(result.state.campaign.id, input.ownerId)
     ) {
       throw new Error('A aventura não está disponível para continuar.');
     }
+    await this.assertCanControlCampaignCharacter(
+      input.sessionId,
+      input.ownerId,
+      input.activeCombatantId,
+    );
 
     const next = structuredClone(result);
     for (const update of input.combatantUpdates) {
@@ -338,13 +475,14 @@ export class MemoryGameRepository implements GameRepository {
       this.combatants.set(combatant.id, structuredClone(combatant));
     }
     const updatedCharacter = next.state.combatants.find(
-      (combatant) => combatant.kind === 'PLAYER',
+      (combatant) => combatant.id === input.activeCombatantId,
     );
     if (updatedCharacter) {
       next.state.character = structuredClone(updatedCharacter);
     }
     if (input.newCombatant) {
       next.state.combatants.push(structuredClone(input.newCombatant.sheet));
+      next.state.combatantInventories[input.newCombatant.sheet.id] = [];
       this.combatants.set(input.newCombatant.sheet.id, structuredClone(input.newCombatant.sheet));
       this.combatantOwners.set(input.newCombatant.sheet.id, input.ownerId);
       this.combatantRules.set(input.newCombatant.sheet.id, next.rules.id);
@@ -364,8 +502,9 @@ export class MemoryGameRepository implements GameRepository {
 
     const now = new Date().toISOString();
     next.state.inventory = structuredClone(input.inventory);
+    next.state.combatantInventories[input.activeCombatantId] = structuredClone(input.inventory);
     next.state.messages.push(
-      createMemoryMessage('PLAYER', input.playerAction, [], now),
+      createMemoryMessage('PLAYER', input.playerAction, [], now, input.activeCombatantId),
       createMemoryMessage('GM', input.narration, input.mechanics, now),
     );
     next.state.events.push(...input.events.map((event) => createMemoryEvent(event, now)));
@@ -378,12 +517,56 @@ export class MemoryGameRepository implements GameRepository {
 
   async endAdventure(sessionId: string, ownerId: string): Promise<void> {
     const result = this.adventures.get(sessionId);
-    if (!result || this.adventureOwners.get(sessionId) !== ownerId) {
-      throw new Error('A aventura solicitada não foi encontrada.');
+    const membership = result
+      ? this.campaignParticipants.get(result.state.campaign.id)?.get(ownerId)
+      : undefined;
+    if (!result || !membership || membership.status !== 'ACTIVE') {
+      throw new CampaignAccessError('A aventura solicitada não foi encontrada.', 404);
+    }
+    if (membership.role !== 'LEADER') {
+      throw new CampaignAccessError('Somente o líder pode encerrar a aventura.', 403);
     }
     result.state.session.status = 'ENDED';
     result.state.session.updatedAt = new Date().toISOString();
     this.adventures.set(sessionId, structuredClone(result));
+  }
+
+  async getCombat(sessionId: string, ownerId: string): Promise<CombatState | undefined> {
+    const adventure = this.adventures.get(sessionId);
+    if (!adventure) return undefined;
+    const participant = this.campaignParticipants
+      .get(adventure.state.campaign.id)?.get(ownerId);
+    if (!participant || participant.status !== 'ACTIVE') return undefined;
+    const combat = this.combats.get(sessionId);
+    return combat ? structuredClone(combat) : undefined;
+  }
+
+  async saveCombat(combat: CombatState, ownerId: string): Promise<CombatState> {
+    const adventure = this.adventures.get(combat.adventureId);
+    if (!adventure) throw new CampaignAccessError('A aventura não foi encontrada.', 404);
+    const participant = this.campaignParticipants
+      .get(adventure.state.campaign.id)?.get(ownerId);
+    if (!participant || participant.status !== 'ACTIVE') {
+      throw new CampaignAccessError('Você não participa desta campanha.', 404);
+    }
+    this.combats.set(combat.adventureId, structuredClone(combat));
+    adventure.state.combat = structuredClone(combat);
+    adventure.state.session.updatedAt = combat.updatedAt;
+    this.adventures.set(combat.adventureId, structuredClone(adventure));
+    return structuredClone(combat);
+  }
+
+  async deleteCombat(sessionId: string, ownerId: string): Promise<void> {
+    const adventure = this.adventures.get(sessionId);
+    if (!adventure) throw new CampaignAccessError('A aventura não foi encontrada.', 404);
+    const participant = this.campaignParticipants
+      .get(adventure.state.campaign.id)?.get(ownerId);
+    if (!participant || participant.status !== 'ACTIVE') {
+      throw new CampaignAccessError('Você não participa desta campanha.', 404);
+    }
+    this.combats.delete(sessionId);
+    delete adventure.state.combat;
+    this.adventures.set(sessionId, structuredClone(adventure));
   }
 
   async consumeAiQuota(ownerId: string, dailyLimit: number): Promise<boolean> {
@@ -396,6 +579,315 @@ export class MemoryGameRepository implements GameRepository {
     this.aiUsage.set(key, used + 1);
     return true;
   }
+
+  async getCampaignParticipant(
+    campaignId: string,
+    userId: string,
+  ): Promise<CampaignParticipantView | undefined> {
+    const participant = this.campaignParticipants.get(campaignId)?.get(userId);
+    return participant ? structuredClone(participant) : undefined;
+  }
+
+  async listCampaignParticipants(campaignId: string): Promise<CampaignParticipantView[]> {
+    return [...(this.campaignParticipants.get(campaignId)?.values() ?? [])]
+      .filter((participant) => participant.status === 'ACTIVE')
+      .sort((left, right) => left.role === right.role
+        ? left.joinedAt.localeCompare(right.joinedAt)
+        : left.role === 'LEADER' ? -1 : 1)
+      .map((participant) => structuredClone(participant));
+  }
+
+  async createCampaignInvite(
+    campaignId: string,
+    createdByUserId: string,
+    tokenHash: string,
+    expiresAt: Date,
+    now: Date,
+  ): Promise<CampaignInviteView> {
+    this.requireMemoryLeader(campaignId, createdByUserId);
+    const invite: CampaignInviteView = {
+      id: randomUUID(),
+      campaignId,
+      status: 'PENDING',
+      createdAt: now.toISOString(),
+      expiresAt: expiresAt.toISOString(),
+    };
+    this.campaignInvites.set(invite.id, { view: invite, tokenHash });
+    return structuredClone(invite);
+  }
+
+  async listCampaignInvites(campaignId: string, now: Date): Promise<CampaignInviteView[]> {
+    for (const invite of this.campaignInvites.values()) {
+      if (
+        invite.view.campaignId === campaignId &&
+        invite.view.status === 'PENDING' &&
+        Date.parse(invite.view.expiresAt) <= now.getTime()
+      ) {
+        invite.view.status = 'EXPIRED';
+      }
+    }
+    return [...this.campaignInvites.values()]
+      .filter((invite) => invite.view.campaignId === campaignId)
+      .map((invite) => structuredClone(invite.view))
+      .sort((left, right) => right.createdAt.localeCompare(left.createdAt));
+  }
+
+  async cancelCampaignInvite(
+    campaignId: string,
+    inviteId: string,
+    actorUserId: string,
+    now: Date,
+  ): Promise<CampaignInviteState | undefined> {
+    this.requireMemoryLeader(campaignId, actorUserId);
+    const invite = this.campaignInvites.get(inviteId);
+    if (!invite || invite.view.campaignId !== campaignId) {
+      return undefined;
+    }
+    if (invite.view.status === 'PENDING') {
+      invite.view.status = Date.parse(invite.view.expiresAt) <= now.getTime()
+        ? 'EXPIRED'
+        : 'CANCELLED';
+      if (invite.view.status === 'CANCELLED') {
+        invite.view.cancelledAt = now.toISOString();
+      }
+    }
+    return invite.view.status;
+  }
+
+  async acceptCampaignInvite(
+    tokenHash: string,
+    userId: string,
+    now: Date,
+  ): Promise<AcceptInviteResult> {
+    const invite = [...this.campaignInvites.values()].find((item) => item.tokenHash === tokenHash);
+    if (!invite) {
+      return { status: 'NOT_FOUND' };
+    }
+
+    const campaignId = invite.view.campaignId;
+    const campaignName = this.campaignNames.get(campaignId);
+    if (!campaignName) {
+      return { status: 'NOT_FOUND' };
+    }
+    if (invite.view.status === 'PENDING' && Date.parse(invite.view.expiresAt) <= now.getTime()) {
+      invite.view.status = 'EXPIRED';
+    }
+    if (invite.view.status !== 'PENDING') {
+      return { status: invite.view.status };
+    }
+
+    const participants = this.campaignParticipants.get(campaignId);
+    if (!participants) {
+      return { status: 'NOT_FOUND' };
+    }
+    const existing = participants.get(userId);
+    if (existing?.status === 'ACTIVE') {
+      return { status: 'ALREADY_MEMBER', campaignId, campaignName };
+    }
+
+    const joinedAt = now.toISOString();
+    const participant: CampaignParticipantView = existing
+      ? { ...existing, role: 'PLAYER', status: 'ACTIVE', joinedAt }
+      : {
+          id: randomUUID(),
+          userId,
+          role: 'PLAYER',
+          status: 'ACTIVE',
+          joinedAt,
+        };
+    participants.set(userId, participant);
+    invite.view.status = 'USED';
+    invite.view.usedAt = joinedAt;
+    invite.usedByUserId = userId;
+    return {
+      status: 'JOINED',
+      campaignId,
+      campaignName,
+      participant: structuredClone(participant),
+    };
+  }
+
+  async removeCampaignParticipant(
+    campaignId: string,
+    participantId: string,
+    actorUserId: string,
+    now: Date,
+  ): Promise<CampaignParticipantView | undefined> {
+    this.requireMemoryLeader(campaignId, actorUserId);
+    const participants = this.campaignParticipants.get(campaignId);
+    const target = [...(participants?.values() ?? [])]
+      .find((participant) => participant.id === participantId);
+    if (!target || target.status !== 'ACTIVE') {
+      return undefined;
+    }
+    if (target.role === 'LEADER') {
+      throw new CampaignAccessError('O líder não pode ser removido da campanha.', 409);
+    }
+    const removed = { ...target, status: 'REMOVED' as const };
+    participants?.set(target.userId, removed);
+    return structuredClone(removed);
+  }
+
+  async getCampaignRoster(
+    campaignId: string,
+    userId: string,
+  ): Promise<CampaignRosterView | undefined> {
+    const participants = this.campaignParticipants.get(campaignId);
+    if (!participants || !this.hasActiveParticipant(campaignId, userId)) {
+      return undefined;
+    }
+    const adventure = [...this.adventures.values()].find(
+      ({ state }) => state.campaign.id === campaignId,
+    );
+    if (!adventure) {
+      return undefined;
+    }
+    const assignments = this.campaignCharacterAssignments.get(campaignId);
+    const byId = new Map([...participants.values()].map((participant) => [
+      participant.id,
+      participant,
+    ]));
+    return {
+      ...(this.campaignRosterLocks.has(campaignId)
+        ? { finalizedAt: this.campaignRosterLocks.get(campaignId) }
+        : {}),
+      participants: await this.listCampaignParticipants(campaignId),
+      characters: adventure.state.combatants
+        .filter((character) => character.kind === 'PLAYER')
+        .map((character) => {
+          const participant = byId.get(assignments?.get(character.id) ?? '');
+          return {
+            character: structuredClone(character),
+            ...(participant
+              ? { controller: { participantId: participant.id, userId: participant.userId } }
+              : {}),
+          };
+        }),
+    };
+  }
+
+  async attachCharacterToCampaign(
+    campaignId: string,
+    characterId: string,
+    userId: string,
+  ): Promise<CombatantSheet> {
+    if (!this.hasActiveParticipant(campaignId, userId)) {
+      throw new CampaignAccessError('Você não participa desta campanha.', 404);
+    }
+    if (this.campaignRosterLocks.has(campaignId)) {
+      throw new CampaignAccessError('A distribuição de fichas desta campanha já foi confirmada.', 409);
+    }
+    const adventure = [...this.adventures.values()].find(
+      ({ state }) => state.campaign.id === campaignId,
+    );
+    const character = this.combatants.get(characterId);
+    if (
+      !adventure ||
+      !character ||
+      character.kind !== 'PLAYER' ||
+      this.combatantOwners.get(characterId) !== userId ||
+      this.characterCampaigns.has(characterId) ||
+      this.combatantRules.get(characterId) !== adventure.rules.id
+    ) {
+      throw new CampaignAccessError('A ficha não está disponível para esta campanha.', 409);
+    }
+
+    adventure.state.combatants.push(structuredClone(character));
+    adventure.state.combatantInventories[characterId] = [];
+    this.characterCampaigns.add(characterId);
+    this.adventures.set(adventure.state.session.id, structuredClone(adventure));
+    return structuredClone(character);
+  }
+
+  async configureCampaignRoster(
+    campaignId: string,
+    leaderUserId: string,
+    assignments: CampaignCharacterAssignmentInput[],
+    now: Date,
+  ): Promise<CampaignRosterView> {
+    this.requireMemoryLeader(campaignId, leaderUserId);
+    if (this.campaignRosterLocks.has(campaignId)) {
+      throw new CampaignAccessError('A distribuição de fichas já foi confirmada e não pode ser alterada.', 409);
+    }
+    const adventure = [...this.adventures.values()].find(
+      ({ state }) => state.campaign.id === campaignId,
+    );
+    const participants = this.campaignParticipants.get(campaignId);
+    if (!adventure || !participants) {
+      throw new CampaignAccessError('A campanha não foi encontrada.', 404);
+    }
+
+    const characters = adventure.state.combatants.filter((item) => item.kind === 'PLAYER');
+    const characterIds = new Set(characters.map((character) => character.id));
+    const participantIds = new Set(
+      [...participants.values()]
+        .filter((participant) => participant.status === 'ACTIVE')
+        .map((participant) => participant.id),
+    );
+    if (
+      characters.length === 0 ||
+      assignments.length !== characters.length ||
+      new Set(assignments.map((item) => item.combatantId)).size !== assignments.length ||
+      assignments.some((item) =>
+        !characterIds.has(item.combatantId) || !participantIds.has(item.participantId),
+      )
+    ) {
+      throw new CampaignAccessError('Atribua cada ficha a um participante ativo, sem duplicidades.', 400);
+    }
+
+    this.campaignCharacterAssignments.set(
+      campaignId,
+      new Map(assignments.map((item) => [item.combatantId, item.participantId])),
+    );
+    this.campaignRosterLocks.set(campaignId, now.toISOString());
+    const roster = await this.getCampaignRoster(campaignId, leaderUserId);
+    if (!roster) {
+      throw new CampaignAccessError('A campanha não foi encontrada.', 404);
+    }
+    return roster;
+  }
+
+  async assertCanControlCampaignCharacter(
+    sessionId: string,
+    userId: string,
+    combatantId: string,
+  ): Promise<void> {
+    const adventure = this.adventures.get(sessionId);
+    if (!adventure || !this.hasActiveParticipant(adventure.state.campaign.id, userId)) {
+      throw new CampaignAccessError('A aventura solicitada não foi encontrada.', 404);
+    }
+    const character = adventure.state.combatants.find(
+      (combatant) => combatant.id === combatantId && combatant.kind === 'PLAYER',
+    );
+    if (!character) {
+      throw new CampaignAccessError('A ficha não pertence a esta campanha.', 404);
+    }
+
+    const participant = this.campaignParticipants.get(adventure.state.campaign.id)?.get(userId);
+    if (participant?.role === 'LEADER') {
+      return;
+    }
+    const assignedParticipantId = this.campaignCharacterAssignments
+      .get(adventure.state.campaign.id)
+      ?.get(combatantId);
+    if (
+      !this.campaignRosterLocks.has(adventure.state.campaign.id) ||
+      assignedParticipantId !== participant?.id
+    ) {
+      throw new CampaignAccessError('Você não controla esta ficha.', 403);
+    }
+  }
+
+  private hasActiveParticipant(campaignId: string, userId: string): boolean {
+    return this.campaignParticipants.get(campaignId)?.get(userId)?.status === 'ACTIVE';
+  }
+
+  private requireMemoryLeader(campaignId: string, userId: string): void {
+    const participant = this.campaignParticipants.get(campaignId)?.get(userId);
+    if (participant?.status !== 'ACTIVE' || participant.role !== 'LEADER') {
+      throw new CampaignAccessError('Apenas o líder pode administrar esta campanha.', 403);
+    }
+  }
 }
 
 export class PrismaGameRepository implements GameRepository {
@@ -405,6 +897,83 @@ export class PrismaGameRepository implements GameRepository {
   constructor(connectionString: string) {
     this.prisma = new PrismaClient({
       adapter: new PrismaPg({ connectionString }),
+    });
+  }
+
+  async getCombat(sessionId: string, ownerId: string): Promise<CombatState | undefined> {
+    const membership = await this.prisma.campaignParticipant.findFirst({
+      where: {
+        userId: ownerId,
+        status: 'ACTIVE',
+        campaign: { sessions: { some: { id: sessionId } } },
+      },
+      select: { id: true },
+    });
+    if (!membership) return undefined;
+    const combat = await this.prisma.adventureCombat.findUnique({
+      where: { sessionId },
+    });
+    if (!combat) return undefined;
+    return readJsonRecord(combat.state) as unknown as CombatState;
+  }
+
+  async saveCombat(combat: CombatState, ownerId: string): Promise<CombatState> {
+    const membership = await this.prisma.campaignParticipant.findFirst({
+      where: {
+        userId: ownerId,
+        status: 'ACTIVE',
+        campaignId: combat.campaignId,
+      },
+      select: { id: true },
+    });
+    if (!membership) {
+      throw new CampaignAccessError('Você não participa desta campanha.', 404);
+    }
+    const savedCombat = await this.prisma.adventureCombat.upsert({
+      where: { sessionId: combat.adventureId },
+      create: {
+        id: combat.id,
+        sessionId: combat.adventureId,
+        campaignId: combat.campaignId,
+        status: combat.status,
+        round: combat.round,
+        activeCombatantId: combat.activeCombatantId,
+        initiativeOrder: jsonInput(combat.initiativeOrder),
+        state: jsonInput(combat),
+        endedAt: combat.endedAt ? new Date(combat.endedAt) : null,
+      },
+      update: {
+        status: combat.status,
+        round: combat.round,
+        activeCombatantId: combat.activeCombatantId,
+        initiativeOrder: jsonInput(combat.initiativeOrder),
+        state: jsonInput(combat),
+        endedAt: combat.endedAt ? new Date(combat.endedAt) : null,
+      },
+    });
+    if (combat.history.length > 0) {
+      await this.prisma.adventureCombatAction.createMany({
+        data: combat.history.map((entry) => ({
+          id: entry.id,
+          combatId: savedCombat.id,
+          combatantId: entry.combatantId,
+          actorUserId: entry.actorUserId,
+          round: entry.round,
+          kind: 'ACTION',
+          action: entry.action,
+          createdAt: new Date(entry.createdAt),
+        })),
+        skipDuplicates: true,
+      });
+    }
+    return structuredClone(combat);
+  }
+
+  async deleteCombat(sessionId: string, ownerId: string): Promise<void> {
+    const combat = await this.getCombat(sessionId, ownerId);
+    if (!combat) return;
+    await this.prisma.adventureCombat.delete({
+      where: { sessionId },
     });
   }
 
@@ -518,7 +1087,12 @@ export class PrismaGameRepository implements GameRepository {
 
   async listAdventures(ownerId: string): Promise<AdventureListItem[]> {
     const records: AdventureListRecord[] = await this.prisma.adventureSession.findMany({
-      where: { status: 'ACTIVE', campaign: { ownerId } },
+      where: {
+        status: 'ACTIVE',
+        campaign: {
+          participants: { some: { userId: ownerId, status: 'ACTIVE' } },
+        },
+      },
       include: {
         campaign: {
           include: {
@@ -577,6 +1151,14 @@ export class PrismaGameRepository implements GameRepository {
           ownerId: input.ownerId,
         },
       });
+      await transaction.campaignParticipant.create({
+        data: {
+          campaignId: campaign.id,
+          userId: input.ownerId,
+          role: 'LEADER',
+          status: 'ACTIVE',
+        },
+      });
       const linkedCharacter = await transaction.combatant.updateMany({
         where: {
           id: character.id,
@@ -625,7 +1207,12 @@ export class PrismaGameRepository implements GameRepository {
 
       await transaction.adventureMessage.createMany({
         data: [
-          { sessionId: input.sessionId, role: 'PLAYER', content: input.playerMessage },
+          {
+            sessionId: input.sessionId,
+            actorCombatantId: input.characterId,
+            role: 'PLAYER',
+            content: input.playerMessage,
+          },
           { sessionId: input.sessionId, role: 'GM', content: input.openingNarration },
         ],
       });
@@ -665,20 +1252,54 @@ export class PrismaGameRepository implements GameRepository {
         select: {
           status: true,
           campaignId: true,
-          campaign: { select: { ownerId: true, ruleSet: { select: { version: true } } } },
+          campaign: {
+            select: {
+              characterAssignmentsLockedAt: true,
+              ruleSet: { select: { version: true } },
+            },
+          },
         },
       });
 
-      if (!session || session.status !== 'ACTIVE' || session.campaign.ownerId !== input.ownerId) {
+      if (!session || session.status !== 'ACTIVE') {
         throw new Error('A aventura não está disponível para continuar.');
+      }
+      const membership = await transaction.campaignParticipant.findUnique({
+        where: {
+          campaignId_userId: {
+            campaignId: session.campaignId,
+            userId: input.ownerId,
+          },
+        },
+        select: { id: true, role: true, status: true },
+      });
+      if (membership?.status !== 'ACTIVE') {
+        throw new CampaignAccessError('Você não participa desta campanha.', 404);
       }
 
       const player = await transaction.combatant.findFirst({
-        where: { campaignId: session.campaignId, kind: 'PLAYER' },
+        where: {
+          id: input.activeCombatantId,
+          campaignId: session.campaignId,
+          kind: 'PLAYER',
+        },
         select: { id: true },
       });
       if (!player) {
-        throw new Error('A aventura não possui um personagem jogador associado.');
+        throw new CampaignAccessError('A ficha não pertence a esta campanha.', 404);
+      }
+      if (membership.role !== 'LEADER') {
+        const assignment = await transaction.campaignCharacterAssignment.findFirst({
+          where: {
+            campaignId: session.campaignId,
+            combatantId: input.activeCombatantId,
+            participantId: membership.id,
+          },
+          select: { id: true },
+        });
+        if (!session.campaign.characterAssignmentsLockedAt || !assignment) {
+          throw new CampaignAccessError('Você não controla esta ficha.', 403);
+        }
       }
 
       for (const update of input.combatantUpdates) {
@@ -730,7 +1351,12 @@ export class PrismaGameRepository implements GameRepository {
 
       await transaction.adventureMessage.createMany({
         data: [
-          { sessionId: input.sessionId, role: 'PLAYER', content: input.playerAction },
+          {
+            sessionId: input.sessionId,
+            actorCombatantId: input.activeCombatantId,
+            role: 'PLAYER',
+            content: input.playerAction,
+          },
           {
             sessionId: input.sessionId,
             role: 'GM',
@@ -791,27 +1417,510 @@ export class PrismaGameRepository implements GameRepository {
       if (!record) {
         throw new Error('A aventura atualizada não pôde ser recuperada.');
       }
-      return mapAdventureRecord(record, this.storageMode);
+      const result = mapAdventureRecord(record, this.storageMode);
+      const activeCharacter = result.state.combatants.find(
+        (combatant) => combatant.id === input.activeCombatantId,
+      );
+      if (activeCharacter) {
+        result.state.character = activeCharacter;
+        result.state.inventory = result.state.combatantInventories[input.activeCombatantId] ?? [];
+      }
+      return result;
     });
   }
 
+  async getCampaignParticipant(
+    campaignId: string,
+    userId: string,
+  ): Promise<CampaignParticipantView | undefined> {
+    const record = await this.prisma.campaignParticipant.findUnique({
+      where: { campaignId_userId: { campaignId, userId } },
+    });
+    return record ? mapCampaignParticipant(record) : undefined;
+  }
+
+  async listCampaignParticipants(campaignId: string): Promise<CampaignParticipantView[]> {
+    const records = await this.prisma.campaignParticipant.findMany({
+      where: { campaignId, status: 'ACTIVE' },
+      orderBy: [{ role: 'asc' }, { joinedAt: 'asc' }],
+    });
+    return records.map(mapCampaignParticipant);
+  }
+
+  async createCampaignInvite(
+    campaignId: string,
+    createdByUserId: string,
+    tokenHash: string,
+    expiresAt: Date,
+    now: Date,
+  ): Promise<CampaignInviteView> {
+    const leader = await this.prisma.campaignParticipant.findFirst({
+      where: { campaignId, userId: createdByUserId, role: 'LEADER', status: 'ACTIVE' },
+      select: { id: true },
+    });
+    if (!leader) {
+      throw new CampaignAccessError('Apenas o líder pode criar convites.', 403);
+    }
+
+    const invite = await this.prisma.campaignInvite.create({
+      data: {
+        campaignId,
+        createdByParticipantId: leader.id,
+        tokenHash,
+        expiresAt,
+        createdAt: now,
+      },
+    });
+    return mapCampaignInvite(invite);
+  }
+
+  async listCampaignInvites(campaignId: string, now: Date): Promise<CampaignInviteView[]> {
+    await this.prisma.campaignInvite.updateMany({
+      where: { campaignId, status: 'PENDING', expiresAt: { lte: now } },
+      data: { status: 'EXPIRED' },
+    });
+    const invites = await this.prisma.campaignInvite.findMany({
+      where: { campaignId },
+      orderBy: { createdAt: 'desc' },
+    });
+    return invites.map(mapCampaignInvite);
+  }
+
+  async cancelCampaignInvite(
+    campaignId: string,
+    inviteId: string,
+    actorUserId: string,
+    now: Date,
+  ): Promise<CampaignInviteState | undefined> {
+    const leader = await this.prisma.campaignParticipant.findFirst({
+      where: { campaignId, userId: actorUserId, role: 'LEADER', status: 'ACTIVE' },
+      select: { id: true },
+    });
+    if (!leader) {
+      throw new CampaignAccessError('Apenas o líder pode cancelar convites.', 403);
+    }
+
+    return this.prisma.$transaction(async (transaction: Prisma.TransactionClient) => {
+      const invite = await transaction.campaignInvite.findFirst({
+        where: { id: inviteId, campaignId },
+        select: { id: true, status: true, expiresAt: true },
+      });
+      if (!invite) {
+        return undefined;
+      }
+      if (invite.status !== 'PENDING') {
+        return invite.status;
+      }
+
+      const expired = invite.expiresAt <= now;
+      const updated = await transaction.campaignInvite.updateMany({
+        where: { id: invite.id, status: 'PENDING' },
+        data: expired
+          ? { status: 'EXPIRED' }
+          : { status: 'CANCELLED', cancelledAt: now },
+      });
+      if (updated.count !== 1) {
+        const latest = await transaction.campaignInvite.findUnique({
+          where: { id: invite.id },
+          select: { status: true },
+        });
+        return latest?.status;
+      }
+      return expired ? 'EXPIRED' : 'CANCELLED';
+    });
+  }
+
+  async acceptCampaignInvite(
+    tokenHash: string,
+    userId: string,
+    now: Date,
+  ): Promise<AcceptInviteResult> {
+    return this.prisma.$transaction(async (transaction: Prisma.TransactionClient) => {
+      const invite = await transaction.campaignInvite.findUnique({
+        where: { tokenHash },
+        include: { campaign: { select: { name: true } } },
+      });
+      if (!invite) {
+        return { status: 'NOT_FOUND' };
+      }
+
+      const existing = await transaction.campaignParticipant.findUnique({
+        where: { campaignId_userId: { campaignId: invite.campaignId, userId } },
+        select: { id: true, status: true },
+      });
+      if (existing?.status === 'ACTIVE') {
+        return {
+          status: 'ALREADY_MEMBER',
+          campaignId: invite.campaignId,
+          campaignName: invite.campaign.name,
+        };
+      }
+
+      if (invite.status === 'PENDING' && invite.expiresAt <= now) {
+        await transaction.campaignInvite.updateMany({
+          where: { id: invite.id, status: 'PENDING', expiresAt: { lte: now } },
+          data: { status: 'EXPIRED' },
+        });
+        return { status: 'EXPIRED' };
+      }
+      if (invite.status !== 'PENDING') {
+        return { status: invite.status };
+      }
+
+      const claimed = await transaction.campaignInvite.updateMany({
+        where: { id: invite.id, status: 'PENDING', expiresAt: { gt: now } },
+        data: { status: 'USED', usedAt: now, usedByUserId: userId },
+      });
+      if (claimed.count !== 1) {
+        const latest = await transaction.campaignInvite.findUnique({
+          where: { id: invite.id },
+          select: { status: true },
+        });
+        return { status: latest?.status ?? 'NOT_FOUND' };
+      }
+
+      const participant = await transaction.campaignParticipant.upsert({
+        where: { campaignId_userId: { campaignId: invite.campaignId, userId } },
+        create: {
+          campaignId: invite.campaignId,
+          userId,
+          role: 'PLAYER',
+          status: 'ACTIVE',
+          joinedAt: now,
+        },
+        update: { role: 'PLAYER', status: 'ACTIVE', joinedAt: now },
+      });
+      return {
+        status: 'JOINED',
+        campaignId: invite.campaignId,
+        campaignName: invite.campaign.name,
+        participant: mapCampaignParticipant(participant),
+      };
+    });
+  }
+
+  async removeCampaignParticipant(
+    campaignId: string,
+    participantId: string,
+    actorUserId: string,
+    now: Date,
+  ): Promise<CampaignParticipantView | undefined> {
+    const leader = await this.prisma.campaignParticipant.findFirst({
+      where: { campaignId, userId: actorUserId, role: 'LEADER', status: 'ACTIVE' },
+      select: { id: true },
+    });
+    if (!leader) {
+      throw new CampaignAccessError('Apenas o líder pode remover participantes.', 403);
+    }
+
+    return this.prisma.$transaction(async (transaction: Prisma.TransactionClient) => {
+      const target = await transaction.campaignParticipant.findFirst({
+        where: { id: participantId, campaignId },
+      });
+      if (!target || target.status !== 'ACTIVE') {
+        return undefined;
+      }
+      if (target.role === 'LEADER') {
+        throw new CampaignAccessError('O líder não pode ser removido da campanha.', 409);
+      }
+
+      const removed = await transaction.campaignParticipant.update({
+        where: { id: target.id },
+        data: { status: 'REMOVED' },
+      });
+      return mapCampaignParticipant(removed);
+    });
+  }
+
+  async getCampaignRoster(
+    campaignId: string,
+    userId: string,
+  ): Promise<CampaignRosterView | undefined> {
+    const campaign: CampaignRosterRecord | null = await this.prisma.campaign.findFirst({
+      where: {
+        id: campaignId,
+        participants: { some: { userId, status: 'ACTIVE' } },
+      },
+      include: {
+        participants: {
+          where: { status: 'ACTIVE' },
+          orderBy: [{ role: 'asc' }, { joinedAt: 'asc' }],
+        },
+        combatants: {
+          where: { kind: 'PLAYER' },
+          include: {
+            attributes: true,
+            skills: true,
+            ruleSet: { include: ruleSetInclude },
+          },
+          orderBy: { createdAt: 'asc' },
+        },
+        characterAssignments: {
+          include: { participant: true },
+        },
+      },
+    });
+    if (!campaign) {
+      return undefined;
+    }
+
+    const assignments = new Map(
+      campaign.characterAssignments.map((assignment) => [
+        assignment.combatantId,
+        assignment.participant,
+      ]),
+    );
+    return {
+      ...(campaign.characterAssignmentsLockedAt
+        ? { finalizedAt: campaign.characterAssignmentsLockedAt.toISOString() }
+        : {}),
+      participants: campaign.participants.map(mapCampaignParticipant),
+      characters: campaign.combatants.map((combatant) => {
+        const controller = assignments.get(combatant.id);
+        return {
+          character: mapCombatant(combatant, mapRuleSet(combatant.ruleSet)),
+          ...(controller
+            ? { controller: { participantId: controller.id, userId: controller.userId } }
+            : {}),
+        };
+      }),
+    };
+  }
+
+  async attachCharacterToCampaign(
+    campaignId: string,
+    characterId: string,
+    userId: string,
+  ): Promise<CombatantSheet> {
+    return this.prisma.$transaction(async (transaction: Prisma.TransactionClient) => {
+      const campaignRows = await transaction.$queryRaw<
+        Array<{ characterAssignmentsLockedAt: Date | null }>
+      >`SELECT "characterAssignmentsLockedAt" FROM "campaigns" WHERE "id" = ${campaignId} FOR UPDATE`;
+      const campaign = campaignRows[0];
+      if (!campaign) {
+        throw new CampaignAccessError('A campanha não foi encontrada.', 404);
+      }
+      if (campaign.characterAssignmentsLockedAt) {
+        throw new CampaignAccessError('A distribuição de fichas desta campanha já foi confirmada.', 409);
+      }
+
+      const participant = await transaction.campaignParticipant.findFirst({
+        where: { campaignId, userId, status: 'ACTIVE' },
+        select: { id: true },
+      });
+      if (!participant) {
+        throw new CampaignAccessError('Você não participa desta campanha.', 404);
+      }
+      const campaignRules = await transaction.campaign.findUnique({
+        where: { id: campaignId },
+        select: { ruleSetId: true },
+      });
+      const ownedCharacter = await transaction.combatant.findFirst({
+        where: {
+          id: characterId,
+          ownerId: userId,
+          kind: 'PLAYER',
+          campaignId: null,
+          ruleSetId: campaignRules?.ruleSetId,
+        },
+        select: { id: true },
+      });
+      if (!ownedCharacter) {
+        throw new CampaignAccessError('A ficha não está disponível para esta campanha.', 409);
+      }
+
+      const attached = await transaction.combatant.updateMany({
+        where: {
+          id: characterId,
+          ownerId: userId,
+          kind: 'PLAYER',
+          campaignId: null,
+          ruleSetId: campaignRules?.ruleSetId,
+        },
+        data: { campaignId },
+      });
+      if (attached.count !== 1) {
+        throw new CampaignAccessError('A ficha já foi associada a outra campanha.', 409);
+      }
+      const record = await transaction.combatant.findUnique({
+        where: { id: characterId },
+        include: {
+          attributes: true,
+          skills: true,
+          ruleSet: { include: ruleSetInclude },
+        },
+      });
+      if (!record) {
+        throw new Error('A ficha associada não pôde ser recuperada.');
+      }
+      return mapCombatant(record, mapRuleSet(record.ruleSet));
+    });
+  }
+
+  async configureCampaignRoster(
+    campaignId: string,
+    leaderUserId: string,
+    assignments: CampaignCharacterAssignmentInput[],
+    now: Date,
+  ): Promise<CampaignRosterView> {
+    await this.prisma.$transaction(async (transaction: Prisma.TransactionClient) => {
+      const campaignRows = await transaction.$queryRaw<
+        Array<{ characterAssignmentsLockedAt: Date | null }>
+      >`SELECT "characterAssignmentsLockedAt" FROM "campaigns" WHERE "id" = ${campaignId} FOR UPDATE`;
+      const campaign = campaignRows[0];
+      if (!campaign) {
+        throw new CampaignAccessError('A campanha não foi encontrada.', 404);
+      }
+      if (campaign.characterAssignmentsLockedAt) {
+        throw new CampaignAccessError('A distribuição de fichas já foi confirmada e não pode ser alterada.', 409);
+      }
+
+      const leader = await transaction.campaignParticipant.findFirst({
+        where: { campaignId, userId: leaderUserId, role: 'LEADER', status: 'ACTIVE' },
+        select: { id: true },
+      });
+      if (!leader) {
+        throw new CampaignAccessError('Apenas o líder pode distribuir as fichas.', 403);
+      }
+
+      const characters: Array<{ id: string }> = await transaction.combatant.findMany({
+        where: { campaignId, kind: 'PLAYER' },
+        select: { id: true },
+      });
+      const characterIds = new Set(characters.map((character) => character.id));
+      const requestedCharacterIds = assignments.map((assignment) => assignment.combatantId);
+      const participantIds = [...new Set(assignments.map((assignment) => assignment.participantId))];
+      const activeParticipants: Array<{ id: string }> = await transaction.campaignParticipant.findMany({
+        where: {
+          campaignId,
+          id: { in: participantIds },
+          status: 'ACTIVE',
+        },
+        select: { id: true },
+      });
+      const activeParticipantIds = new Set(activeParticipants.map((participant) => participant.id));
+      if (
+        characters.length === 0 ||
+        assignments.length !== characters.length ||
+        new Set(requestedCharacterIds).size !== assignments.length ||
+        requestedCharacterIds.some((id) => !characterIds.has(id)) ||
+        participantIds.some((id) => !activeParticipantIds.has(id))
+      ) {
+        throw new CampaignAccessError('Atribua cada ficha a um participante ativo, sem duplicidades.', 400);
+      }
+
+      await transaction.campaignCharacterAssignment.createMany({
+        data: assignments.map((assignment) => ({
+          id: randomUUID(),
+          campaignId,
+          combatantId: assignment.combatantId,
+          participantId: assignment.participantId,
+          assignedAt: now,
+        })),
+      });
+      await transaction.campaign.update({
+        where: { id: campaignId },
+        data: { characterAssignmentsLockedAt: now },
+      });
+    });
+
+    const roster = await this.getCampaignRoster(campaignId, leaderUserId);
+    if (!roster) {
+      throw new CampaignAccessError('A campanha não foi encontrada.', 404);
+    }
+    return roster;
+  }
+
+  async assertCanControlCampaignCharacter(
+    sessionId: string,
+    userId: string,
+    combatantId: string,
+  ): Promise<void> {
+    const membership = await this.prisma.campaignParticipant.findFirst({
+      where: {
+        userId,
+        status: 'ACTIVE',
+        campaign: { sessions: { some: { id: sessionId } } },
+      },
+      select: { id: true, role: true, campaignId: true },
+    });
+    if (!membership) {
+      throw new CampaignAccessError('A aventura solicitada não foi encontrada.', 404);
+    }
+
+    const character = await this.prisma.combatant.findFirst({
+      where: { id: combatantId, campaignId: membership.campaignId, kind: 'PLAYER' },
+      select: { id: true },
+    });
+    if (!character) {
+      throw new CampaignAccessError('A ficha não pertence a esta campanha.', 404);
+    }
+    if (membership.role === 'LEADER') {
+      return;
+    }
+
+    const campaign = await this.prisma.campaign.findUnique({
+      where: { id: membership.campaignId },
+      select: { characterAssignmentsLockedAt: true },
+    });
+    const assignment = await this.prisma.campaignCharacterAssignment.findFirst({
+      where: {
+        campaignId: membership.campaignId,
+        combatantId,
+        participantId: membership.id,
+      },
+      select: { id: true },
+    });
+    if (!campaign?.characterAssignmentsLockedAt || !assignment) {
+      throw new CampaignAccessError('Você não controla esta ficha.', 403);
+    }
+  }
+
   async endAdventure(sessionId: string, ownerId: string): Promise<void> {
+    const membership = await this.prisma.campaignParticipant.findFirst({
+      where: {
+        userId: ownerId,
+        status: 'ACTIVE',
+        campaign: { sessions: { some: { id: sessionId } } },
+      },
+      select: { role: true },
+    });
+    if (!membership) {
+      throw new CampaignAccessError('A aventura solicitada não foi encontrada.', 404);
+    }
+    if (membership.role !== 'LEADER') {
+      throw new CampaignAccessError('Somente o líder pode encerrar a aventura.', 403);
+    }
+
     const result = await this.prisma.adventureSession.updateMany({
-      where: { id: sessionId, status: 'ACTIVE', campaign: { ownerId } },
+      where: {
+        id: sessionId,
+        status: 'ACTIVE',
+        campaign: {
+          participants: {
+            some: { userId: ownerId, role: 'LEADER', status: 'ACTIVE' },
+          },
+        },
+      },
       data: { status: 'ENDED' },
     });
     if (result.count !== 1) {
-      throw new Error('A aventura não está ativa ou não foi encontrada.');
+      throw new CampaignAccessError('A aventura não está ativa ou não foi encontrada.', 409);
     }
   }
 
   private loadAdventure(
     sessionId: string,
-    ownerId: string,
+    userId: string,
     client: PrismaClient | Prisma.TransactionClient = this.prisma,
   ): Promise<AdventureRecord | null> {
     return client.adventureSession.findFirst({
-      where: { id: sessionId, campaign: { ownerId } },
+      where: {
+        id: sessionId,
+        campaign: {
+          participants: { some: { userId, status: 'ACTIVE' } },
+        },
+      },
       include: adventureInclude,
     });
   }
@@ -903,6 +2012,42 @@ interface RuleSetRecord {
     damageDieSides: number;
     sortOrder: number;
   }>;
+}
+
+function mapCampaignParticipant(record: {
+  id: string;
+  userId: string;
+  role: 'LEADER' | 'PLAYER';
+  status: 'ACTIVE' | 'REMOVED';
+  joinedAt: Date;
+}): CampaignParticipantView {
+  return {
+    id: record.id,
+    userId: record.userId,
+    role: record.role,
+    status: record.status,
+    joinedAt: record.joinedAt.toISOString(),
+  };
+}
+
+function mapCampaignInvite(record: {
+  id: string;
+  campaignId: string;
+  status: CampaignInviteState;
+  createdAt: Date;
+  expiresAt: Date;
+  usedAt: Date | null;
+  cancelledAt: Date | null;
+}): CampaignInviteView {
+  return {
+    id: record.id,
+    campaignId: record.campaignId,
+    status: record.status,
+    createdAt: record.createdAt.toISOString(),
+    expiresAt: record.expiresAt.toISOString(),
+    ...(record.usedAt ? { usedAt: record.usedAt.toISOString() } : {}),
+    ...(record.cancelledAt ? { cancelledAt: record.cancelledAt.toISOString() } : {}),
+  };
 }
 
 function mapRuleSet(record: RuleSetRecord): GameRules {
@@ -1021,12 +2166,14 @@ function createMemoryMessage(
   content: string,
   mechanics: AdventureMechanicDisplay[],
   createdAt = new Date().toISOString(),
+  actorCombatantId?: string,
 ) {
   return {
     id: randomUUID(),
     role,
     content,
     createdAt,
+    ...(actorCombatantId ? { actorCombatantId } : {}),
     mechanics: structuredClone(mechanics),
   };
 }
@@ -1131,11 +2278,24 @@ function mapAdventureRecord(
         name: item.name,
         quantity: item.quantity,
       })),
+      combatantInventories: Object.fromEntries(
+        record.campaign.combatants.map((combatant) => [
+          combatant.id,
+          combatant.inventory.map((item) => ({
+            id: item.id,
+            name: item.name,
+            quantity: item.quantity,
+          })),
+        ]),
+      ),
       messages: record.messages.map((message) => ({
         id: message.id,
         role: message.role,
         content: message.content,
         createdAt: message.createdAt.toISOString(),
+        ...(message.actorCombatantId
+          ? { actorCombatantId: message.actorCombatantId }
+          : {}),
         mechanics: readMechanics(message.mechanics),
       })),
       events: record.events.map((event) => ({
