@@ -1,0 +1,288 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum CombatantKind {
+  PLAYER
+  NPC
+  MONSTER
+}
+
+enum AdventureStatus {
+  ACTIVE
+  ENDED
+}
+
+enum AdventureMessageRole {
+  PLAYER
+  GM
+}
+
+model RuleSet {
+  id                      String              @id @default(cuid())
+  slug                    String              @unique
+  name                    String
+  version                 Int                 @default(1)
+  isDefault               Boolean             @default(false)
+  creationAttributePoints Int
+  creationSkillPoints     Int
+  startingLevel           Int                 @default(1)
+  hpBase                  Int                 @default(10)
+  hpPerAttribute          Int                 @default(2)
+  hpPerLevel              Int                 @default(2)
+  hpAttributeCode         String              @default("vigor")
+  defenseBase             Int                 @default(10)
+  defenseAttributeCode    String              @default("reflexos")
+  initiativeAttributeCode String              @default("reflexos")
+  initiativeSkillCode     String              @default("percepcao")
+  criticalMargin          Int                 @default(5)
+  createdAt               DateTime            @default(now())
+  updatedAt               DateTime            @updatedAt
+  attributes              RuleSetAttribute[]
+  skills                  RuleSetSkill[]
+  difficulties            RuleSetDifficulty[]
+  weapons                 RuleSetWeapon[]
+  campaigns               Campaign[]
+  combatants              Combatant[]
+
+  @@map("rule_sets")
+}
+
+model RuleSetAttribute {
+  id            String  @id @default(cuid())
+  ruleSetId     String
+  code          String
+  name          String
+  description   String  @default("")
+  minValue      Int     @default(0)
+  maxValue      Int     @default(5)
+  maxAtCreation Int     @default(3)
+  sortOrder     Int     @default(0)
+  isActive      Boolean @default(true)
+  ruleSet       RuleSet @relation(fields: [ruleSetId], references: [id], onDelete: Cascade)
+
+  @@unique([ruleSetId, code])
+  @@index([ruleSetId, isActive, sortOrder])
+  @@map("rule_set_attributes")
+}
+
+model RuleSetSkill {
+  id                   String  @id @default(cuid())
+  ruleSetId            String
+  code                 String
+  name                 String
+  description          String  @default("")
+  defaultAttributeCode String
+  minRank              Int     @default(0)
+  maxRank              Int     @default(4)
+  maxAtCreation        Int     @default(2)
+  sortOrder            Int     @default(0)
+  isActive             Boolean @default(true)
+  ruleSet              RuleSet @relation(fields: [ruleSetId], references: [id], onDelete: Cascade)
+
+  @@unique([ruleSetId, code])
+  @@index([ruleSetId, isActive, sortOrder])
+  @@map("rule_set_skills")
+}
+
+model RuleSetDifficulty {
+  id           String  @id @default(cuid())
+  ruleSetId    String
+  code         String
+  name         String
+  targetNumber Int
+  sortOrder    Int     @default(0)
+  isActive     Boolean @default(true)
+  ruleSet      RuleSet @relation(fields: [ruleSetId], references: [id], onDelete: Cascade)
+
+  @@unique([ruleSetId, code])
+  @@index([ruleSetId, isActive, sortOrder])
+  @@map("rule_set_difficulties")
+}
+
+model RuleSetWeapon {
+  id                  String  @id @default(cuid())
+  ruleSetId           String
+  code                String
+  name                String
+  attackStyle         String
+  attackAttributeCode String
+  attackSkillCode     String
+  rangeBand           String
+  damageDice          Int     @default(1)
+  damageDieSides      Int
+  sortOrder           Int     @default(0)
+  isActive            Boolean @default(true)
+  ruleSet             RuleSet @relation(fields: [ruleSetId], references: [id], onDelete: Cascade)
+
+  @@unique([ruleSetId, code])
+  @@index([ruleSetId, isActive, sortOrder])
+  @@map("rule_set_weapons")
+}
+
+model Campaign {
+  id         String             @id @default(cuid())
+  name       String
+  ruleSetId  String
+  ownerId    String?
+  createdAt  DateTime           @default(now())
+  updatedAt  DateTime           @updatedAt
+  ruleSet    RuleSet            @relation(fields: [ruleSetId], references: [id], onDelete: Restrict)
+  combatants Combatant[]
+  actions    GameAction[]
+  sessions   AdventureSession[]
+
+  @@map("campaigns")
+}
+
+model Combatant {
+  id          String                   @id @default(cuid())
+  name        String
+  ownerId     String?
+  kind        CombatantKind            @default(PLAYER)
+  level       Int                      @default(1)
+  currentHp   Int
+  maxHp       Int
+  armorBonus  Int                      @default(0)
+  shieldBonus Int                      @default(0)
+  ruleSetId   String
+  campaignId  String?
+  createdAt   DateTime                 @default(now())
+  updatedAt   DateTime                 @updatedAt
+  ruleSet     RuleSet                  @relation(fields: [ruleSetId], references: [id], onDelete: Restrict)
+  campaign    Campaign?                @relation(fields: [campaignId], references: [id], onDelete: SetNull)
+  attributes  CombatantAttribute[]
+  skills      CombatantSkill[]
+  inventory   AdventureInventoryItem[]
+  actions     GameAction[]
+  rolls       DiceRoll[]
+
+  @@index([campaignId, kind])
+  @@map("combatants")
+}
+
+model CombatantAttribute {
+  id          String    @id @default(cuid())
+  combatantId String
+  code        String
+  value       Int
+  combatant   Combatant @relation(fields: [combatantId], references: [id], onDelete: Cascade)
+
+  @@unique([combatantId, code])
+  @@map("combatant_attributes")
+}
+
+model CombatantSkill {
+  id          String    @id @default(cuid())
+  combatantId String
+  code        String
+  rank        Int
+  combatant   Combatant @relation(fields: [combatantId], references: [id], onDelete: Cascade)
+
+  @@unique([combatantId, code])
+  @@map("combatant_skills")
+}
+
+model GameAction {
+  id             String     @id @default(cuid())
+  campaignId     String?
+  combatantId    String?
+  kind           String
+  payload        Json
+  rulesetVersion Int
+  createdAt      DateTime   @default(now())
+  campaign       Campaign?  @relation(fields: [campaignId], references: [id], onDelete: SetNull)
+  combatant      Combatant? @relation(fields: [combatantId], references: [id], onDelete: SetNull)
+  roll           DiceRoll?
+
+  @@index([campaignId, createdAt])
+  @@index([combatantId, createdAt])
+  @@map("game_actions")
+}
+
+model DiceRoll {
+  id           String     @id @default(cuid())
+  gameActionId String     @unique
+  combatantId  String?
+  purpose      String
+  dice         Json
+  modifier     Int        @default(0)
+  targetNumber Int?
+  total        Int?
+  outcome      String
+  createdAt    DateTime   @default(now())
+  gameAction   GameAction @relation(fields: [gameActionId], references: [id], onDelete: Cascade)
+  combatant    Combatant? @relation(fields: [combatantId], references: [id], onDelete: SetNull)
+
+  @@index([combatantId, createdAt])
+  @@map("dice_rolls")
+}
+
+model AdventureSession {
+  id           String             @id @default(cuid())
+  campaignId   String
+  theme        String
+  summary      String             @default("")
+  currentScene String             @default("")
+  status       AdventureStatus    @default(ACTIVE)
+  createdAt    DateTime           @default(now())
+  updatedAt    DateTime           @updatedAt
+  campaign     Campaign           @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  messages     AdventureMessage[]
+  events       StoryEvent[]
+
+  @@index([campaignId, status])
+  @@map("adventure_sessions")
+}
+
+model AdventureMessage {
+  id        String               @id @default(cuid())
+  sessionId String
+  role      AdventureMessageRole
+  content   String               @db.Text
+  mechanics Json?
+  createdAt DateTime             @default(now())
+  session   AdventureSession     @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, createdAt])
+  @@map("adventure_messages")
+}
+
+model StoryEvent {
+  id          String           @id @default(cuid())
+  sessionId   String
+  type        String
+  title       String
+  description String           @db.Text
+  data        Json?
+  createdAt   DateTime         @default(now())
+  session     AdventureSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, createdAt])
+  @@map("story_events")
+}
+
+model AdventureInventoryItem {
+  id          String    @id @default(cuid())
+  combatantId String
+  name        String
+  quantity    Int       @default(1)
+  combatant   Combatant @relation(fields: [combatantId], references: [id], onDelete: Cascade)
+
+  @@index([combatantId])
+  @@map("adventure_inventory_items")
+}
+
+model AiUsageCounter {
+  ownerId    String
+  usageDate  DateTime @db.Date
+  requests   Int      @default(0)
+
+  @@id([ownerId, usageDate])
+  @@map("ai_usage_counters")
+}

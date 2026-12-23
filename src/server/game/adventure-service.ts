@@ -1,0 +1,999 @@
+import { randomUUID } from 'node:crypto';
+import type {
+  AdventureMechanicDisplay,
+  AdventureState,
+  AttackDisplay,
+  CheckDisplay,
+  InventoryDisplay,
+  InventoryItem,
+} from '../../shared/game/adventure.js';
+import type { CombatantSheet } from '../../shared/game/characters.js';
+import type { GameRules } from '../../shared/game/rules.js';
+import {
+  beginCombatTurn,
+  createNonPlayerCombatant,
+  isInWeaponRange,
+  resolveCheck,
+  resolveTurnAttack,
+} from './engine.js';
+import {
+  type AiMessage,
+  type AiProvider,
+} from './ai-provider.js';
+import type {
+  AdventureCombatantInput,
+  AdventureRepositoryResult,
+  AdventureRollInput,
+  GameRepository,
+  StoryEventInput,
+} from './repository.js';
+
+const recentMessageLimit = 12;
+const eventContextLimit = 20;
+const storyEventTypes = [
+  'LOCATION',
+  'NPC',
+  'MONSTER',
+  'MISSION',
+  'DECISION',
+  'CONSEQUENCE',
+  'REWARD',
+] as const;
+const validEventTypes = new Set<string>(storyEventTypes);
+
+const masterInstructions = [
+  'Você é o Mestre de Bolso, mestre de RPG de mesa em português.',
+  'Narre com liberdade, mantenha continuidade e aceite ações livres; não force opções predefinidas.',
+  'Você sugere apenas intenções mecânicas estruturadas. Nunca invente dados, resultados, HP, dano ou alterações de ficha.',
+  'O servidor executa e valida qualquer teste, ataque, dano, ficha de NPC/monstro e alteração de inventário.',
+  'Responda exclusivamente com um objeto JSON válido, sem markdown nem texto fora do JSON.',
+].join(' ');
+
+export class AdventureRequestError extends Error {
+  constructor(
+    message: string,
+    readonly statusCode: number,
+  ) {
+    super(message);
+    this.name = 'AdventureRequestError';
+  }
+}
+
+export class InvalidAiResponseError extends Error {
+  readonly publicMessage =
+    'O Mestre IA retornou uma resposta fora do formato esperado. Tente novamente.';
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'InvalidAiResponseError';
+  }
+}
+
+interface CheckIntent {
+  type: 'check';
+  attributeCode: string;
+  skillCode: string;
+  difficultyCode: string;
+  reason: string;
+}
+
+interface AttackIntent {
+  type: 'attack';
+  attackerId: string;
+  targetId: string;
+  weaponCode: string;
+  distance: 'ENGAGED' | 'NEAR' | 'FAR';
+}
+
+type MechanicIntent = CheckIntent | AttackIntent;
+
+interface CombatantProposal {
+  name: string;
+  kind: 'NPC' | 'MONSTER';
+  description: string;
+  personality: string;
+  objective: string;
+  level: number;
+  attributes: Record<string, number>;
+  skills: Record<string, number>;
+  armorBonus: number;
+  shieldBonus: number;
+}
+
+interface InventoryChange {
+  operation: 'ADD' | 'REMOVE';
+  name: string;
+  quantity: number;
+  reason: string;
+}
+
+interface AdventurePlan {
+  narration: string;
+  summary: string;
+  events: StoryEventInput[];
+  combatant?: CombatantProposal;
+  mechanic?: MechanicIntent;
+  inventoryChanges: InventoryChange[];
+}
+
+interface NarrationPlan {
+  narration: string;
+  summary: string;
+  events: StoryEventInput[];
+}
+
+export class AdventureService {
+  constructor(
+    private readonly repository: GameRepository,
+    private readonly ai: AiProvider,
+  ) {}
+
+  listAvailableCharacters(ownerId: string): Promise<CombatantSheet[]> {
+    return this.repository.listAvailableCharacters(ownerId);
+  }
+
+  listAdventures(ownerId: string) {
+    return this.repository.listAdventures(ownerId);
+  }
+
+  async getAdventure(sessionId: string, ownerId: string): Promise<AdventureState> {
+    const adventure = await this.repository.getAdventure(sessionId, ownerId);
+    if (!adventure) {
+      throw new AdventureRequestError('A aventura solicitada não foi encontrada.', 404);
+    }
+    return adventure.state;
+  }
+
+  async createAdventure(input: {
+    campaignName: string;
+    characterId: string;
+    theme: string;
+  }, ownerId: string): Promise<AdventureState> {
+    const campaignName = requiredInputText(input.campaignName, 'O nome da aventura', 2, 60);
+    const theme = requiredInputText(input.theme, 'O tema', 3, 1000);
+    const character = (await this.repository.listAvailableCharacters(ownerId)).find(
+      (item) => item.id === input.characterId,
+    );
+    if (!character) {
+      throw new AdventureRequestError(
+        'Escolha um personagem disponível antes de iniciar a aventura.',
+        400,
+      );
+    }
+
+    const rules = await this.repository.getDefaultRules();
+    const prompt = buildOpeningPrompt(campaignName, theme, character, rules);
+    const { plan, combatant } = await completeValidated(
+      this.ai,
+      prompt,
+      (response) => {
+        const plan = parseAdventurePlan(response, false);
+        return {
+          plan,
+          combatant: makeCombatant(plan.combatant, rules),
+        };
+      },
+    );
+    const result = await this.repository.createAdventure({
+      ownerId,
+      campaignId: randomUUID(),
+      sessionId: randomUUID(),
+      campaignName,
+      theme,
+      characterId: character.id,
+      rules,
+      playerMessage: `Tema escolhido: ${theme}`,
+      openingNarration: plan.narration,
+      summary: plan.summary,
+      events: [
+        {
+          type: 'LOCATION',
+          title: campaignName,
+          description: `A aventura começa com o tema: ${theme}`,
+        },
+        ...plan.events,
+      ],
+      combatant,
+    });
+
+    return result.state;
+  }
+
+  async takeAction(sessionId: string, action: string, ownerId: string): Promise<AdventureState> {
+    const playerAction = requiredInputText(action, 'A ação', 1, 2000);
+    const adventure = await this.repository.getAdventure(sessionId, ownerId);
+    if (!adventure) {
+      throw new AdventureRequestError('A aventura solicitada não foi encontrada.', 404);
+    }
+    if (adventure.state.session.status !== 'ACTIVE') {
+      throw new AdventureRequestError('Esta aventura já foi encerrada.', 409);
+    }
+
+    const { plan, newCombatant, nextInventory } = await completeValidated(
+      this.ai,
+      buildActionPrompt(adventure, playerAction),
+      (response) => {
+        const plan = parseAdventurePlan(response, true);
+        const newCombatant = makeCombatant(plan.combatant, adventure.rules);
+        const nextInventory = applyInventoryChanges(
+          adventure.state.inventory,
+          plan.inventoryChanges,
+        );
+        if (plan.mechanic) {
+          validateMechanic(adventure, plan.mechanic);
+        }
+        return { plan, newCombatant, nextInventory };
+      },
+    );
+    const mechanicalResults: AdventureMechanicDisplay[] = [];
+    const combatantUpdates: Array<{ id: string; currentHp: number }> = [];
+    let roll: AdventureRollInput | undefined;
+
+    if (plan.mechanic?.type === 'check') {
+      const result = executeCheck(adventure, plan.mechanic);
+      mechanicalResults.push(result.display);
+      roll = result.roll;
+    } else if (plan.mechanic?.type === 'attack') {
+      const result = executeAttack(adventure, plan.mechanic);
+      mechanicalResults.push(result.display);
+      combatantUpdates.push({
+        id: result.target.id,
+        currentHp: result.display.targetHpAfter,
+      });
+      roll = result.roll;
+    }
+
+    const inventoryDisplays = plan.inventoryChanges.map(
+      (change): InventoryDisplay => ({
+        type: 'INVENTORY',
+        ...change,
+      }),
+    );
+    mechanicalResults.push(...inventoryDisplays);
+
+    let narration = plan.narration;
+    let summary = plan.summary;
+    let events = plan.events;
+    if (mechanicalResults.length > 0) {
+      const consequence = await completeValidated(
+        this.ai,
+        buildConsequencePrompt(adventure, playerAction, plan.narration, mechanicalResults),
+        parseNarrationPlan,
+      );
+      narration = consequence.narration;
+      summary = consequence.summary;
+      events = [...events, ...consequence.events];
+    }
+
+    const result: AdventureRepositoryResult =
+      await this.repository.appendAdventureTurn({
+        ownerId,
+        sessionId,
+        rules: adventure.rules,
+        playerAction,
+        narration,
+        summary,
+        events,
+        mechanics: mechanicalResults,
+        inventory: nextInventory,
+        combatantUpdates,
+        newCombatant,
+        roll,
+      });
+
+    return result.state;
+  }
+
+  async endAdventure(sessionId: string, ownerId: string): Promise<AdventureState> {
+    const adventure = await this.repository.getAdventure(sessionId, ownerId);
+    if (!adventure) {
+      throw new AdventureRequestError('A aventura solicitada não foi encontrada.', 404);
+    }
+    if (adventure.state.session.status !== 'ACTIVE') {
+      throw new AdventureRequestError('Esta aventura já foi encerrada.', 409);
+    }
+    await this.repository.endAdventure(sessionId, ownerId);
+    return this.getAdventure(sessionId, ownerId);
+  }
+}
+
+async function completeValidated<T>(
+  ai: AiProvider,
+  messages: AiMessage[],
+  validate: (response: string) => T,
+): Promise<T> {
+  const firstResponse = await ai.complete(messages);
+  try {
+    return validate(firstResponse);
+  } catch (error) {
+    if (!(error instanceof InvalidAiResponseError)) {
+      throw error;
+    }
+
+    const correctedResponse = await ai.complete([
+      ...messages,
+      { role: 'assistant', content: firstResponse.slice(0, 15000) },
+      {
+        role: 'user',
+        content: JSON.stringify({
+          task: 'Correct your previous response to satisfy the requested JSON contract.',
+          validationError: error.message,
+          constraints: [
+            'Return only one valid JSON object, without markdown or text outside it.',
+            'Use every required field with the exact field names and enum values from the original request.',
+            'Do not invent dice results or change any game mechanics.',
+          ],
+        }),
+      },
+    ]);
+    return validate(correctedResponse);
+  }
+}
+
+function buildOpeningPrompt(
+  campaignName: string,
+  theme: string,
+  character: CombatantSheet,
+  rules: GameRules,
+): AiMessage[] {
+  return [
+    { role: 'system', content: `${masterInstructions} Prepare a vivid opening scene.` },
+    {
+      role: 'user',
+      content: JSON.stringify({
+        task: 'Create the opening scene of a solo adventure.',
+        campaignName,
+        theme,
+        character: describeCombatant(character, rules),
+        rules: describeRules(rules),
+        response: {
+          narration: 'Opening scene, addressed directly to the player.',
+          summary: 'Persistent concise story summary.',
+          events: describeEventContract(),
+          combatant: describeCombatantContract(),
+        },
+        constraints: [
+          'Do not request a roll before the player takes an action.',
+          'Do not invent dice results or modify the player character.',
+          'If creating a combatant, use only attribute and skill codes and ranges supplied in rules.',
+          'Set only the requested JSON fields.',
+        ],
+      }),
+    },
+  ];
+}
+
+function buildActionPrompt(
+  adventure: AdventureRepositoryResult,
+  playerAction: string,
+): AiMessage[] {
+  const { state, rules } = adventure;
+  const messages = state.messages.slice(-recentMessageLimit).map((message) => ({
+    role: message.role === 'PLAYER' ? ('user' as const) : ('assistant' as const),
+    content: message.content.slice(0, 1800),
+  }));
+  const context = {
+    task: 'Interpret the player action and propose at most one validated game mechanic.',
+    theme: state.session.theme,
+    summary: state.session.summary,
+    currentScene: state.session.currentScene,
+    recentMessages: messages,
+    player: describeCombatant(state.character, rules),
+    otherCombatants: state.combatants
+      .filter((combatant) => combatant.id !== state.character.id)
+      .map((combatant) => ({
+        ...describeCombatant(combatant, rules),
+        id: combatant.id,
+      })),
+    inventory: state.inventory,
+    recentEvents: state.events.slice(-eventContextLimit).map((event) => ({
+      type: event.type,
+      title: event.title,
+      description: event.description,
+      data: event.data,
+    })),
+    rules: describeRules(rules),
+    playerAction,
+    response: {
+      narration: 'Narrative setup before any mechanical resolution.',
+      summary: 'Updated concise persistent story summary.',
+      events: describeEventContract(),
+      mechanic: {
+        allowedForms: [
+          null,
+          {
+            type: 'check',
+            requiredFields: ['attributeCode', 'skillCode', 'difficultyCode', 'reason'],
+            codesMustComeFrom: 'rules',
+          },
+          {
+            type: 'attack',
+            requiredFields: ['attackerId', 'targetId', 'weaponCode', 'distance'],
+            distanceValues: ['ENGAGED', 'NEAR', 'FAR'],
+            idsAndWeaponCodeMustComeFrom: 'supplied context and rules',
+          },
+        ],
+        maximumCount: 1,
+      },
+      combatant: describeCombatantContract(),
+      inventoryChanges: {
+        maximumCount: 5,
+        operations: ['ADD', 'REMOVE'],
+        quantity: { integer: true, minimum: 1, maximum: 10 },
+        fields: ['operation', 'name', 'quantity', 'reason'],
+        removeOnlyItemsInSuppliedInventory: true,
+      },
+    },
+    constraints: [
+      'Request a check only when the outcome is uncertain and consequential; select codes and difficulty from the supplied rules.',
+      'Use the exact enum spelling and codes shown in the response contract, context, and rules.',
+      'For an attack, use only IDs and weapon codes supplied in context, and choose one listed distance.',
+      'Use checks for uncertain actions such as convincing, searching, sneaking, or surviving danger.',
+      'Never provide a die result, total, success, failure, damage, HP change, or direct stat edit.',
+      'Do not use inventoryChanges for anything except a plausible item gained or consumed in the fiction.',
+      'Do not create a combatant unless the story needs a named NPC or creature.',
+    ],
+  };
+
+  return [
+    { role: 'system', content: `${masterInstructions} Continue the established campaign.` },
+    { role: 'user', content: JSON.stringify(context) },
+  ];
+}
+
+function buildConsequencePrompt(
+  adventure: AdventureRepositoryResult,
+  playerAction: string,
+  setup: string,
+  mechanics: AdventureMechanicDisplay[],
+): AiMessage[] {
+  return [
+    {
+      role: 'system',
+      content: `${masterInstructions} Narrate the consequence of the server-resolved mechanic.`,
+    },
+    {
+      role: 'user',
+      content: JSON.stringify({
+        theme: adventure.state.session.theme,
+        summary: adventure.state.session.summary,
+        player: adventure.state.character.name,
+        playerAction,
+        narrativeSetup: setup,
+        serverResults: mechanics,
+        response: {
+          narration: 'Continue the scene and describe consequences consistent with server results.',
+          summary: 'Updated concise persistent story summary.',
+          events: describeEventContract(),
+        },
+        constraints: [
+          'The supplied serverResults are authoritative; do not change or contradict them.',
+          'Do not make another test, attack, damage calculation, or inventory change.',
+          'Do not invent additional mechanical outcomes.',
+          'Use only the supplied event types and exact JSON field names.',
+        ],
+      }),
+    },
+  ];
+}
+
+function parseAdventurePlan(content: string, allowMechanics: boolean): AdventurePlan {
+  const value = parseJsonObject(content);
+  const narration = requiredText(value.narration, 'narration', 5000);
+  const summary = requiredText(value.summary, 'summary', 3000);
+  const events = parseEvents(value.events);
+  const combatant = value.combatant === undefined || value.combatant === null
+    ? undefined
+    : parseCombatant(value.combatant);
+  const mechanic = value.mechanic === undefined || value.mechanic === null
+    ? undefined
+    : parseMechanic(value.mechanic);
+  const inventoryChanges = parseInventoryChanges(value.inventoryChanges);
+
+  if (!allowMechanics && (mechanic || inventoryChanges.length > 0)) {
+    throw new InvalidAiResponseError('Opening response included unsupported mechanics.');
+  }
+
+  return { narration, summary, events, combatant, mechanic, inventoryChanges };
+}
+
+function parseNarrationPlan(content: string): NarrationPlan {
+  const value = parseJsonObject(content);
+  if (value.mechanic !== undefined || value.inventoryChanges !== undefined || value.combatant !== undefined) {
+    throw new InvalidAiResponseError('Consequence response attempted to change game mechanics.');
+  }
+  return {
+    narration: requiredText(value.narration, 'narration', 5000),
+    summary: requiredText(value.summary, 'summary', 3000),
+    events: parseEvents(value.events),
+  };
+}
+
+function executeCheck(
+  adventure: AdventureRepositoryResult,
+  intent: CheckIntent,
+): { display: CheckDisplay; roll: AdventureRollInput } {
+  const { state, rules } = adventure;
+  const attribute = rules.attributes.find((item) => item.code === intent.attributeCode);
+  const skill = rules.skills.find((item) => item.code === intent.skillCode);
+  const difficulty = rules.difficulties.find((item) => item.code === intent.difficultyCode);
+
+  if (!attribute || !skill || !difficulty) {
+    throw new InvalidAiResponseError('The AI suggested a check outside the active rule set.');
+  }
+
+  const result = resolveCheck(rules, {
+    attributeCode: attribute.code,
+    skillCode: skill.code,
+    targetNumber: difficulty.targetNumber,
+    attributes: state.character.attributes,
+    skills: state.character.skills,
+  });
+  const display: CheckDisplay = {
+    type: 'CHECK',
+    reason: intent.reason,
+    attributeName: attribute.name,
+    skillName: skill.name,
+    difficultyName: difficulty.name,
+    dieResult: result.dieResult,
+    modifier: result.modifier,
+    total: result.total,
+    targetNumber: result.targetNumber,
+    outcome: result.outcome,
+  };
+
+  return {
+    display,
+    roll: {
+      kind: 'ABILITY_CHECK',
+      combatantId: state.character.id,
+      purpose: `${skill.name}: ${intent.reason}`,
+      dice: { d20: result.dieResult },
+      modifier: result.modifier,
+      targetNumber: result.targetNumber,
+      total: result.total,
+      outcome: result.outcome,
+      payload: { reason: intent.reason, attribute: attribute.code, skill: skill.code },
+    },
+  };
+}
+
+function validateMechanic(
+  adventure: AdventureRepositoryResult,
+  intent: MechanicIntent,
+): void {
+  if (intent.type === 'check') {
+    const { rules } = adventure;
+    if (
+      !rules.attributes.some((attribute) => attribute.code === intent.attributeCode) ||
+      !rules.skills.some((skill) => skill.code === intent.skillCode) ||
+      !rules.difficulties.some((difficulty) => difficulty.code === intent.difficultyCode)
+    ) {
+      throw new InvalidAiResponseError('The AI suggested a check outside the active rule set.');
+    }
+    return;
+  }
+
+  const { state, rules } = adventure;
+  const attacker = state.combatants.find((item) => item.id === intent.attackerId);
+  const target = state.combatants.find((item) => item.id === intent.targetId);
+  const weapon = rules.weapons.find((item) => item.code === intent.weaponCode);
+  if (!attacker || !target || attacker.id === target.id || !weapon) {
+    throw new InvalidAiResponseError('The AI suggested an attack with an unknown combatant or weapon.');
+  }
+  if (attacker.currentHp <= 0 || target.currentHp <= 0) {
+    throw new InvalidAiResponseError('The AI suggested an attack involving an incapacitated combatant.');
+  }
+  if (!isInWeaponRange(weapon, intent.distance)) {
+    throw new InvalidAiResponseError('The AI suggested an attack outside the weapon range.');
+  }
+}
+
+function executeAttack(
+  adventure: AdventureRepositoryResult,
+  intent: AttackIntent,
+): {
+  display: AttackDisplay;
+  target: CombatantSheet;
+  roll: AdventureRollInput;
+} {
+  const { state, rules } = adventure;
+  const attacker = state.combatants.find((item) => item.id === intent.attackerId);
+  const target = state.combatants.find((item) => item.id === intent.targetId);
+  const weapon = rules.weapons.find((item) => item.code === intent.weaponCode);
+
+  if (!attacker || !target || attacker.id === target.id || !weapon) {
+    throw new InvalidAiResponseError('The AI suggested an attack with an unknown combatant or weapon.');
+  }
+  if (attacker.currentHp <= 0 || target.currentHp <= 0) {
+    throw new InvalidAiResponseError('The AI suggested an attack involving an incapacitated combatant.');
+  }
+  if (!isInWeaponRange(weapon, intent.distance)) {
+    throw new InvalidAiResponseError('The AI suggested an attack outside the weapon range.');
+  }
+
+  const { attack } = resolveTurnAttack(
+    rules,
+    beginCombatTurn(attacker.id),
+    { attacker, target, weapon, distance: intent.distance },
+  );
+  const display: AttackDisplay = {
+    type: 'ATTACK',
+    attackerName: attacker.name,
+    targetName: target.name,
+    weaponName: weapon.name,
+    dieResult: attack.check.dieResult,
+    modifier: attack.check.modifier,
+    total: attack.check.total,
+    targetNumber: attack.check.targetNumber,
+    outcome: attack.check.outcome,
+    hit: attack.hit,
+    damageDice: attack.damageDice,
+    damage: attack.damage,
+    targetHpAfter: attack.targetHpAfter,
+  };
+
+  return {
+    display,
+    target,
+    roll: {
+      kind: 'ATTACK',
+      combatantId: attacker.id,
+      purpose: `${attacker.name} ataca ${target.name} com ${weapon.name}`,
+      dice: { d20: attack.check.dieResult, damage: attack.damageDice },
+      modifier: attack.check.modifier,
+      targetNumber: attack.check.targetNumber,
+      total: attack.check.total,
+      outcome: attack.check.outcome,
+      payload: {
+        attackerId: attacker.id,
+        targetId: target.id,
+        weaponCode: weapon.code,
+        hit: attack.hit,
+        damage: attack.damage,
+      },
+    },
+  };
+}
+
+function makeCombatant(
+  proposal: CombatantProposal | undefined,
+  rules: GameRules,
+): AdventureCombatantInput | undefined {
+  if (!proposal) {
+    return undefined;
+  }
+
+  try {
+    const sheet = createNonPlayerCombatant(rules, {
+      id: randomUUID(),
+      name: proposal.name,
+      kind: proposal.kind,
+      level: proposal.level,
+      attributes: proposal.attributes,
+      skills: proposal.skills,
+      armorBonus: proposal.armorBonus,
+      shieldBonus: proposal.shieldBonus,
+    });
+    return {
+      sheet,
+      description: proposal.description,
+      personality: proposal.personality,
+      objective: proposal.objective,
+    };
+  } catch {
+    throw new InvalidAiResponseError('The AI proposed an invalid NPC or monster sheet.');
+  }
+}
+
+function applyInventoryChanges(
+  current: InventoryItem[],
+  changes: InventoryChange[],
+): InventoryItem[] {
+  const next = structuredClone(current);
+
+  for (const change of changes) {
+    const index = next.findIndex(
+      (item) => item.name.toLocaleLowerCase() === change.name.toLocaleLowerCase(),
+    );
+    if (change.operation === 'ADD') {
+      if (index >= 0) {
+        if (next[index].quantity + change.quantity > 99) {
+          throw new InvalidAiResponseError('The AI proposed exceeding the item quantity limit.');
+        }
+        next[index].quantity += change.quantity;
+      } else {
+        if (next.length >= 30) {
+          throw new InvalidAiResponseError('The AI proposed exceeding the inventory item limit.');
+        }
+        next.push({ id: randomUUID(), name: change.name, quantity: change.quantity });
+      }
+      continue;
+    }
+
+    if (index < 0 || next[index].quantity < change.quantity) {
+      throw new InvalidAiResponseError('The AI proposed removing an item the character does not have.');
+    }
+    next[index].quantity -= change.quantity;
+    if (next[index].quantity === 0) {
+      next.splice(index, 1);
+    }
+  }
+
+  return next;
+}
+
+function describeCombatant(combatant: CombatantSheet, rules: GameRules) {
+  return {
+    id: combatant.id,
+    name: combatant.name,
+    kind: combatant.kind,
+    level: combatant.level,
+    currentHp: combatant.currentHp,
+    maxHp: combatant.maxHp,
+    defense: combatant.defense,
+    attributes: rules.attributes.map((item) => ({
+      code: item.code,
+      name: item.name,
+      value: combatant.attributes[item.code] ?? 0,
+    })),
+    skills: rules.skills.map((item) => ({
+      code: item.code,
+      name: item.name,
+      rank: combatant.skills[item.code] ?? 0,
+    })),
+  };
+}
+
+function describeRules(rules: GameRules) {
+  return {
+    attributes: rules.attributes.map(({ code, name, minValue, maxValue }) => ({
+      code,
+      name,
+      minValue,
+      maxValue,
+    })),
+    skills: rules.skills.map(({
+      code,
+      name,
+      defaultAttributeCode,
+      minRank,
+      maxRank,
+    }) => ({
+      code,
+      name,
+      defaultAttributeCode,
+      minRank,
+      maxRank,
+    })),
+    difficulties: rules.difficulties.map(({ code, name, targetNumber }) => ({
+      code,
+      name,
+      targetNumber,
+    })),
+    weapons: rules.weapons.map(({
+      code,
+      name,
+      attackStyle,
+      attackAttributeCode,
+      attackSkillCode,
+      rangeBand,
+      damageDice,
+      damageDieSides,
+    }) => ({
+      code,
+      name,
+      attackStyle,
+      attackAttributeCode,
+      attackSkillCode,
+      rangeBand,
+      damageDice,
+      damageDieSides,
+    })),
+  };
+}
+
+function describeEventContract() {
+  return {
+    maximumCount: 5,
+    allowedTypes: storyEventTypes,
+    requiredFields: ['type', 'title', 'description'],
+    optionalFields: ['data'],
+  };
+}
+
+function describeCombatantContract() {
+  return {
+    optional: true,
+    allowedKinds: ['NPC', 'MONSTER'],
+    requiredFields: [
+      'name',
+      'kind',
+      'description',
+      'personality',
+      'objective',
+      'level',
+      'attributes',
+      'skills',
+      'armorBonus',
+      'shieldBonus',
+    ],
+    statsMustUseCodesAndRangesFrom: 'rules',
+    valueBounds: {
+      level: { integer: true, minimum: 1, maximum: 100 },
+      armorBonus: { integer: true, minimum: 0, maximum: 3 },
+      shieldBonus: { integer: true, minimum: 0, maximum: 1 },
+    },
+  };
+}
+
+function parseMechanic(value: unknown): MechanicIntent {
+  if (!isRecord(value) || typeof value.type !== 'string') {
+    throw new InvalidAiResponseError('The AI returned an invalid mechanic.');
+  }
+
+  if (value.type === 'check') {
+    return {
+      type: 'check',
+      attributeCode: requiredText(value.attributeCode, 'attributeCode', 100),
+      skillCode: requiredText(value.skillCode, 'skillCode', 100),
+      difficultyCode: requiredText(value.difficultyCode, 'difficultyCode', 100),
+      reason: requiredText(value.reason, 'reason', 300),
+    };
+  }
+
+  if (value.type === 'attack') {
+    if (
+      value.distance !== 'ENGAGED' &&
+      value.distance !== 'NEAR' &&
+      value.distance !== 'FAR'
+    ) {
+      throw new InvalidAiResponseError('The AI returned an invalid attack distance.');
+    }
+    return {
+      type: 'attack',
+      attackerId: requiredText(value.attackerId, 'attackerId', 100),
+      targetId: requiredText(value.targetId, 'targetId', 100),
+      weaponCode: requiredText(value.weaponCode, 'weaponCode', 100),
+      distance: value.distance,
+    };
+  }
+
+  throw new InvalidAiResponseError('The AI returned an unsupported mechanic.');
+}
+
+function parseCombatant(value: unknown): CombatantProposal {
+  if (!isRecord(value) || (value.kind !== 'NPC' && value.kind !== 'MONSTER')) {
+    throw new InvalidAiResponseError('The AI returned an invalid NPC or monster.');
+  }
+
+  return {
+    name: requiredText(value.name, 'combatant.name', 60),
+    kind: value.kind,
+    description: requiredText(value.description, 'combatant.description', 1000),
+    personality: requiredText(value.personality, 'combatant.personality', 500),
+    objective: requiredText(value.objective, 'combatant.objective', 500),
+    level: requiredInteger(value.level, 'combatant.level', 1, 100),
+    attributes: integerRecord(value.attributes, 'combatant.attributes'),
+    skills: integerRecord(value.skills, 'combatant.skills'),
+    armorBonus: requiredInteger(value.armorBonus, 'combatant.armorBonus', 0, 3),
+    shieldBonus: requiredInteger(value.shieldBonus, 'combatant.shieldBonus', 0, 1),
+  };
+}
+
+function parseEvents(value: unknown): StoryEventInput[] {
+  if (value === undefined || value === null) {
+    return [];
+  }
+  if (!Array.isArray(value) || value.length > 5) {
+    throw new InvalidAiResponseError('The AI returned too many or invalid story events.');
+  }
+
+  return value.map((event) => {
+    if (!isRecord(event) || typeof event.type !== 'string' || !validEventTypes.has(event.type)) {
+      throw new InvalidAiResponseError('The AI returned an invalid story event type.');
+    }
+    return {
+      type: event.type,
+      title: requiredText(event.title, 'event.title', 100),
+      description: requiredText(event.description, 'event.description', 1000),
+      ...(event.data === undefined || event.data === null
+        ? {}
+        : { data: parseSimpleData(event.data) }),
+    };
+  });
+}
+
+function parseInventoryChanges(value: unknown): InventoryChange[] {
+  if (value === undefined || value === null) {
+    return [];
+  }
+  if (!Array.isArray(value) || value.length > 5) {
+    throw new InvalidAiResponseError('The AI returned too many or invalid inventory changes.');
+  }
+
+  return value.map((change) => {
+    if (!isRecord(change) || (change.operation !== 'ADD' && change.operation !== 'REMOVE')) {
+      throw new InvalidAiResponseError('The AI returned an invalid inventory operation.');
+    }
+    return {
+      operation: change.operation,
+      name: requiredText(change.name, 'inventory.name', 80),
+      quantity: requiredInteger(change.quantity, 'inventory.quantity', 1, 10),
+      reason: requiredText(change.reason, 'inventory.reason', 300),
+    };
+  });
+}
+
+function parseSimpleData(value: unknown): Record<string, unknown> {
+  if (!isRecord(value) || Object.keys(value).length > 20) {
+    throw new InvalidAiResponseError('The AI returned invalid event data.');
+  }
+  if (JSON.stringify(value).length > 2000) {
+    throw new InvalidAiResponseError('The AI returned oversized event data.');
+  }
+  return value;
+}
+
+function integerRecord(value: unknown, field: string): Record<string, number> {
+  if (!isRecord(value) || Object.keys(value).length > 50) {
+    throw new InvalidAiResponseError(`The AI returned invalid ${field}.`);
+  }
+  return Object.fromEntries(
+    Object.entries(value).map(([key, item]) => [
+      key,
+      requiredInteger(item, `${field}.${key}`, 0, 100),
+    ]),
+  );
+}
+
+function parseJsonObject(content: string): Record<string, unknown> {
+  try {
+    const value: unknown = JSON.parse(content);
+    if (!isRecord(value)) {
+      throw new Error('Expected a JSON object.');
+    }
+    return value;
+  } catch {
+    throw new InvalidAiResponseError('The AI response was not valid JSON.');
+  }
+}
+
+function requiredText(value: unknown, field: string, maxLength: number): string {
+  if (typeof value !== 'string' || value.trim().length === 0 || value.length > maxLength) {
+    throw new InvalidAiResponseError(`The AI returned an invalid ${field}.`);
+  }
+  return value.trim();
+}
+
+function requiredInteger(value: unknown, field: string, minimum: number, maximum: number): number {
+  if (
+    typeof value !== 'number' ||
+    !Number.isInteger(value) ||
+    value < minimum ||
+    value > maximum
+  ) {
+    throw new InvalidAiResponseError(`The AI returned an invalid ${field}.`);
+  }
+  return value;
+}
+
+function requiredInputText(
+  value: string,
+  label: string,
+  minimum: number,
+  maximum: number,
+): string {
+  const trimmed = value.trim();
+  if (trimmed.length < minimum || trimmed.length > maximum) {
+    throw new AdventureRequestError(
+      `${label} precisa ter entre ${minimum} e ${maximum} caracteres.`,
+      400,
+    );
+  }
+  return trimmed;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
