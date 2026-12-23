@@ -117,6 +117,69 @@
   line-height: 1.55;
 }
 
+.adventure-mode-picker,
+.adventure-character-picker {
+  margin: 15px 0;
+  border: 0;
+  padding: 0;
+}
+
+.adventure-mode-picker legend,
+.adventure-character-picker legend {
+  margin-bottom: 7px;
+  color: #45483f;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+}
+
+.adventure-mode-picker > div,
+.adventure-character-picker > div,
+.action-character-picker > div {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.adventure-mode-picker label,
+.adventure-character-picker label {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-height: 58px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #fbfaf5;
+  cursor: pointer;
+}
+
+.adventure-mode-picker label:has(input:checked),
+.adventure-character-picker label:has(input:checked) {
+  border-color: #69775a;
+  background: #f1f4ec;
+}
+
+.adventure-mode-picker input,
+.adventure-character-picker input {
+  margin-top: 2px;
+  accent-color: var(--green);
+}
+
+.adventure-mode-picker span,
+.adventure-character-picker span {
+  display: grid;
+  gap: 3px;
+}
+
+.adventure-mode-picker small,
+.adventure-character-picker small {
+  color: var(--muted);
+  font-size: 9px;
+  line-height: 1.35;
+}
+
 .adventure-field input:focus,
 .adventure-field select:focus,
 .adventure-field textarea:focus,
@@ -813,6 +876,156 @@
   font-weight: 700;
 }
 
+.action-character-picker {
+  border: 0;
+  padding: 0;
+  margin: 0;
+}
+
+.action-character-picker legend {
+  margin-bottom: 7px;
+  color: #46483f;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.action-character-picker > div {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.action-character-picker label {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  min-height: 48px;
+  padding: 8px;
+  border: 1px solid #ddd7c8;
+  border-radius: 5px;
+  background: #fff;
+  cursor: pointer;
+}
+
+.action-character-picker label:has(input:checked) {
+  border-color: #69775a;
+  background: #f1f4ec;
+}
+
+.action-character-picker input {
+  accent-color: var(--green);
+  margin-top: 2px;
+}
+
+.action-character-picker span {
+  display: grid;
+  gap: 3px;
+}
+
+.action-character-picker small {
+  color: var(--muted);
+  font-size: 8px;
+}
+
+.character-selector {
+  display: grid;
+  gap: 8px;
+  margin: 14px 0;
+}
+
+.character-selector > div {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 7px;
+}
+
+.character-selector-item {
+  display: grid;
+  gap: 3px;
+  min-height: 58px;
+  padding: 9px 10px;
+  border: 1px solid #ddd7c8;
+  border-radius: 6px;
+  background: #fbfaf5;
+  text-align: left;
+  cursor: pointer;
+}
+
+.character-selector-item.is-controlled {
+  border-left: 3px solid #69775a;
+}
+
+.character-selector-item.is-selected {
+  border-color: #69775a;
+  background: #f1f4ec;
+  box-shadow: 0 0 0 2px rgba(105, 119, 90, 0.10);
+}
+
+.character-selector-item small {
+  color: var(--muted);
+  font-size: 8px;
+}
+
+.campaign-items-panel {
+  display: grid;
+  gap: 10px;
+  margin: 14px 0;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: rgba(255,255,255,.72);
+}
+
+.campaign-items-panel h2 {
+  margin: 3px 0 0;
+  font-family: Georgia, serif;
+  font-size: 17px;
+}
+
+.campaign-item-list {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.campaign-item-list > div {
+  display: grid;
+  gap: 3px;
+  padding: 8px;
+  border: 1px solid #e2dccd;
+  border-radius: 5px;
+}
+
+.campaign-item-list small {
+  color: var(--muted);
+  font-size: 8px;
+}
+
+.campaign-item-form {
+  display: grid;
+  grid-template-columns: minmax(130px, 1fr) minmax(160px, 2fr) auto;
+  gap: 7px;
+}
+
+.campaign-item-form input {
+  min-height: 38px;
+  padding: 8px 10px;
+  border: 1px solid #d8d2c4;
+  border-radius: 4px;
+  background: #fff;
+}
+
+.wallet-balance {
+  display: flex;
+  justify-content: space-between;
+  margin: 0 0 8px;
+  padding: 8px 10px;
+  border-radius: 5px;
+  background: #f1eee4;
+  color: #606257;
+  font-size: 10px;
+}
+
 .composer-footer {
   display: flex;
   align-items: center;
@@ -1141,6 +1354,10 @@
 
 @media (max-width: 850px) {
   .lobby-grid {
+    grid-template-columns: 1fr;
+  }
+  .adventure-mode-picker > div,
+  .adventure-character-picker > div {
     grid-template-columns: 1fr;
   }
 

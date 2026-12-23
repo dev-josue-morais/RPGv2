@@ -8,6 +8,11 @@ export interface InventoryItem {
   id: string;
   name: string;
   quantity: number;
+  description?: string;
+  category?: string;
+  weight?: number;
+  state?: string;
+  catalogItemId?: string;
 }
 
 export interface CheckDisplay {
@@ -92,6 +97,36 @@ export interface AdventureState {
   rules: GameRules;
   storageMode: 'memory' | 'supabase';
   combat?: CombatState;
+  campaignItems: CampaignItem[];
+  currencyName: string;
+  wallets: Record<string, CharacterWallet>;
+}
+
+export interface CampaignItem {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  weight?: number;
+  availableQuantity?: number;
+  properties?: Record<string, unknown>;
+  isActive: boolean;
+}
+
+export interface CharacterWallet {
+  combatantId: string;
+  balance: number;
+  currencyName: string;
+  movements: MoneyMovement[];
+}
+
+export interface MoneyMovement {
+  id: string;
+  amount: number;
+  kind: 'RECEIVE' | 'SPEND' | 'TRANSFER';
+  reason: string;
+  actorUserId: string;
+  createdAt: string;
 }
 
 export interface AdventureListItem {

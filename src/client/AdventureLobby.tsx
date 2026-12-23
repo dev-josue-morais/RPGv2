@@ -31,7 +31,8 @@ export default function AdventureLobby({
   const [adventures, setAdventures] = useState<AdventureListItem[]>([]);
   const [storageMode, setStorageMode] = useState<'memory' | 'supabase'>();
   const [campaignName, setCampaignName] = useState('');
-  const [characterId, setCharacterId] = useState('');
+  const [adventureMode, setAdventureMode] = useState<'solo' | 'group'>('solo');
+  const [selectedCharacterIds, setSelectedCharacterIds] = useState<string[]>([]);
   const [theme, setTheme] = useState('');
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
@@ -53,11 +54,16 @@ export default function AdventureLobby({
       setCharacters(charactersBody.characters);
       setAdventures(adventuresBody.adventures);
       setStorageMode(charactersBody.storageMode);
-      setCharacterId((current) =>
-        charactersBody.characters.some((character) => character.id === current)
-          ? current
-          : charactersBody.characters[0]?.id ?? '',
-      );
+      setSelectedCharacterIds((current) => {
+        const available = charactersBody.characters
+          .map((character) => character.id)
+          .filter((id) => current.includes(id));
+        return available.length > 0
+          ? available
+          : charactersBody.characters[0]
+            ? [charactersBody.characters[0].id]
+            : [];
+      });
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : 'Não foi possível carregar as aventuras.');
     } finally {
@@ -71,13 +77,23 @@ export default function AdventureLobby({
 
   async function createAdventure(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
+    if (selectedCharacterIds.length === 0) {
+      setError('Selecione pelo menos uma ficha para começar.');
+      return;
+    }
     setCreating(true);
     setError(undefined);
     try {
       const response = await apiFetch('/api/adventures', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ campaignName, characterId, theme }),
+        body: JSON.stringify({
+          campaignName,
+          mode: adventureMode,
+          characterId: selectedCharacterIds[0],
+          characterIds: selectedCharacterIds,
+          theme,
+        }),
       });
       const body = await readResponse<{ adventure: AdventureState }>(response);
       onOpenAdventure(body.adventure);
@@ -106,7 +122,9 @@ export default function AdventureLobby({
           ← Início
         </button>
         <span className="adventure-brand">MESTRE DE BOLSO</span>
-        <span className="adventure-header-note">MODO SOLO</span>
+        <span className="adventure-header-note">
+          {adventureMode === 'group' ? 'MODO GRUPO' : 'MODO SOLO'}
+        </span>
         <button className="account-signout" type="button" onClick={onSignOut}>Sair</button>
       </header>
 
@@ -154,20 +172,63 @@ export default function AdventureLobby({
                         placeholder="Ex.: As Cinzas de Valedouro"
                       />
                     </label>
-                    <label className="adventure-field">
-                      Herói
-                      <select
-                        value={characterId}
-                        onChange={(event) => setCharacterId(event.target.value)}
-                        required
-                      >
+                    <fieldset className="adventure-mode-picker">
+                      <legend>Modo da aventura</legend>
+                      <div>
+                        <label>
+                          <input
+                            type="radio"
+                            name="adventure-mode"
+                            value="solo"
+                            checked={adventureMode === 'solo'}
+                            onChange={() => setAdventureMode('solo')}
+                          />
+                          <span>
+                            <strong>Solo</strong>
+                            <small>Você controla uma ou várias fichas.</small>
+                          </span>
+                        </label>
+                        <label>
+                          <input
+                            type="radio"
+                            name="adventure-mode"
+                            value="group"
+                            checked={adventureMode === 'group'}
+                            onChange={() => setAdventureMode('group')}
+                          />
+                          <span>
+                            <strong>Grupo</strong>
+                            <small>Convide participantes e distribua as fichas.</small>
+                          </span>
+                        </label>
+                      </div>
+                    </fieldset>
+                    <fieldset className="adventure-character-picker">
+                      <legend>
+                        {adventureMode === 'solo'
+                          ? 'Fichas que você controla'
+                          : 'Fichas iniciais do grupo'}
+                      </legend>
+                      <div>
                         {characters.map((character) => (
-                          <option key={character.id} value={character.id}>
-                            {character.name} · HP {character.currentHp}/{character.maxHp}
-                          </option>
+                          <label key={character.id}>
+                            <input
+                              type="checkbox"
+                              checked={selectedCharacterIds.includes(character.id)}
+                              onChange={(event) => {
+                                setSelectedCharacterIds((current) => event.target.checked
+                                  ? [...current, character.id]
+                                  : current.filter((id) => id !== character.id));
+                              }}
+                            />
+                            <span>
+                              <strong>{character.name}</strong>
+                              <small>HP {character.currentHp}/{character.maxHp}</small>
+                            </span>
+                          </label>
                         ))}
-                      </select>
-                    </label>
+                      </div>
+                    </fieldset>
                     <label className="adventure-field">
                       Cenário ou tema
                       <textarea

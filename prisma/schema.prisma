@@ -163,6 +163,10 @@ model Campaign {
   invites                      CampaignInvite[]
   characterAssignments         CampaignCharacterAssignment[]
   combats                      AdventureCombat[]
+  items                        CampaignItem[]
+  currencyName                 String                    @default("Moedas")
+  wallets                      CharacterWallet[]
+  moneyMovements               MoneyMovement[]
 
   @@map("campaigns")
 }
@@ -191,6 +195,7 @@ model Combatant {
   adventureMessages AdventureMessage[]
   campaignCharacterAssignments CampaignCharacterAssignment[]
   combatActions                AdventureCombatAction[]
+  wallet                       CharacterWallet?
 
   @@unique([id, campaignId])
   @@index([campaignId, kind])
@@ -368,10 +373,84 @@ model AdventureInventoryItem {
   combatantId String
   name        String
   quantity    Int       @default(1)
+  state       String    @default("NORMAL")
+  catalogItemId String?
   combatant   Combatant @relation(fields: [combatantId], references: [id], onDelete: Cascade)
+  catalogItem CampaignItem? @relation(fields: [catalogItemId], references: [id], onDelete: SetNull)
 
   @@index([combatantId])
+  @@unique([combatantId, catalogItemId])
   @@map("adventure_inventory_items")
+}
+
+model CampaignItem {
+  id          String   @id @default(cuid())
+  campaignId  String
+  name        String
+  description String   @db.Text @default("")
+  category    String   @default("GERAL")
+  weight      Float?
+  properties  Json?
+  availableQuantity Int?
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  campaign    Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  inventory   AdventureInventoryItem[]
+  movements   ItemMovement[]
+
+  @@unique([campaignId, name])
+  @@index([campaignId, isActive])
+  @@map("campaign_items")
+}
+
+model CharacterWallet {
+  id          String   @id @default(cuid())
+  campaignId  String
+  combatantId String   @unique
+  balance     Int      @default(0)
+  updatedAt   DateTime @updatedAt
+  campaign    Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  combatant   Combatant @relation(fields: [combatantId], references: [id], onDelete: Cascade)
+  movements   MoneyMovement[]
+
+  @@index([campaignId])
+  @@map("character_wallets")
+}
+
+model MoneyMovement {
+  id          String   @id @default(cuid())
+  campaignId  String
+  walletId    String
+  combatantId String
+  amount      Int
+  kind        String
+  reason      String   @db.Text
+  actorUserId String
+  createdAt   DateTime @default(now())
+  campaign    Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  wallet      CharacterWallet @relation(fields: [walletId], references: [id], onDelete: Cascade)
+
+  @@index([campaignId, createdAt])
+  @@index([walletId, createdAt])
+  @@map("money_movements")
+}
+
+model ItemMovement {
+  id          String   @id @default(cuid())
+  campaignId  String
+  itemId      String
+  combatantId String
+  quantity    Int
+  operation   String
+  reason      String   @db.Text
+  actorUserId String
+  createdAt   DateTime @default(now())
+  item        CampaignItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+  @@index([campaignId, createdAt])
+  @@index([combatantId, createdAt])
+  @@map("item_movements")
 }
 
 model CampaignParticipant {

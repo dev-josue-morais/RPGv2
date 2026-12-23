@@ -37,6 +37,8 @@ async function createCampaign(): Promise<MemoryGameRepository> {
     campaignName: 'As Cinzas de Valedouro',
     theme: 'Fantasia medieval',
     characterId: created.character.id,
+    characterIds: [created.character.id],
+    mode: 'group',
     rules: defaultRules,
     playerMessage: 'Tema escolhido: fantasia medieval',
     openingNarration: 'A jornada começa.',
@@ -118,6 +120,39 @@ test('cancels pending invitations and does not consume an invite for an existing
   );
   assert.equal((await service.listInvites('campaign-1', 'leader-user'))
     .find((item) => item.id === duplicateInvite.invite.id)?.status, 'PENDING');
+});
+
+test('creates a solo campaign with multiple player characters', async () => {
+  const repository = new MemoryGameRepository();
+  const first = createPlayerCharacter(defaultRules, draft, 'campaign-hero');
+  assert.ok(first.character);
+  await repository.createCombatant(first.character, defaultRules, 'leader-user');
+  const secondDraft = {
+    ...draft,
+    name: 'Bram',
+  };
+  const second = createPlayerCharacter(defaultRules, secondDraft, 'campaign-hero-2');
+  assert.ok(second.character);
+  await repository.createCombatant(second.character, defaultRules, 'leader-user');
+
+  const result = await repository.createAdventure({
+    ownerId: 'leader-user',
+    campaignId: 'campaign-multi',
+    sessionId: 'session-multi',
+    campaignName: 'Grupo solo',
+    theme: 'Fantasia',
+    characterId: 'campaign-hero',
+    characterIds: ['campaign-hero', 'campaign-hero-2'],
+    mode: 'solo',
+    rules: defaultRules,
+    playerMessage: 'Tema escolhido: Fantasia',
+    openingNarration: 'A jornada começa.',
+    summary: 'A jornada começou.',
+    events: [],
+  });
+
+  assert.equal(result.state.combatants.length, 2);
+  assert.equal(result.state.character.id, 'campaign-hero');
 });
 
 test('rejects expired invitation tokens', async () => {

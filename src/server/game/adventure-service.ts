@@ -7,6 +7,7 @@ import type {
   CheckDisplay,
   InventoryDisplay,
   InventoryItem,
+  CampaignItem,
 } from '../../shared/game/adventure.js';
 import type { CombatantSheet } from '../../shared/game/characters.js';
 import type { GameRules } from '../../shared/game/rules.js';
@@ -108,6 +109,12 @@ interface InventoryChange {
   reason: string;
 }
 
+interface MoneyChange {
+  kind: 'RECEIVE' | 'SPEND';
+  amount: number;
+  reason: string;
+}
+
 interface AdventurePlan {
   narration: string;
   summary: string;
@@ -115,6 +122,7 @@ interface AdventurePlan {
   combatant?: CombatantProposal;
   mechanic?: MechanicIntent;
   inventoryChanges: InventoryChange[];
+  combatMode?: 'START' | 'END';
 }
 
 interface NarrationPlan {
@@ -156,14 +164,18 @@ export class AdventureService {
   async createAdventure(input: {
     campaignName: string;
     characterId: string;
+    characterIds: string[];
+    mode: 'solo' | 'group';
     theme: string;
   }, ownerId: string): Promise<AdventureState> {
     const campaignName = requiredInputText(input.campaignName, 'O nome da aventura', 2, 60);
     const theme = requiredInputText(input.theme, 'O tema', 3, 1000);
-    const character = (await this.repository.listAvailableCharacters(ownerId)).find(
-      (item) => item.id === input.characterId,
-    );
-    if (!character) {
+    const availableCharacters = await this.repository.listAvailableCharacters(ownerId);
+    const characters = input.characterIds
+      .map((characterId) => availableCharacters.find((item) => item.id === characterId))
+      .filter((character): character is NonNullable<typeof character> => Boolean(character));
+    const character = characters.find((item) => item.id === input.characterId) ?? characters[0];
+    if (!character || characters.length === 0) {
       throw new AdventureRequestError(
         'Escolha um personagem disponível antes de iniciar a aventura.',
         400,
@@ -190,6 +202,8 @@ export class AdventureService {
       campaignName,
       theme,
       characterId: character.id,
+      characterIds: characters.map((item) => item.id),
+      mode: input.mode,
       rules,
       playerMessage: `Tema escolhido: ${theme}`,
       openingNarration: plan.narration,
@@ -213,13 +227,14 @@ export class AdventureService {
     action: string,
     ownerId: string,
     activeCombatantId: string,
+    participantCombatantIds: string[] = [activeCombatantId],
     requestId?: string,
     combatRequest?: {
       requestId: string;
       expectedVersion: number;
       entry: CombatHistoryEntry;
     },
-  ): Promise<AdventureState> {
+  ): Promise<{ state: AdventureState; combatMode?: 'START' | 'END' }> {
     const playerAction = requiredInputText(action, 'A ação', 1, 2000);
     const adventure = await this.repository.getAdventure(sessionId, ownerId);
     if (!adventure) {
@@ -244,13 +259,14 @@ export class AdventureService {
 
     const { plan, newCombatant, nextInventory } = await completeValidated(
       this.ai,
-      buildActionPrompt(adventure, playerAction),
+      buildActionPrompt(adventure, playerAction, participantCombatantIds),
       (response) => {
         const plan = parseAdventurePlan(response, true);
         const newCombatant = makeCombatant(plan.combatant, adventure.rules);
         const nextInventory = applyInventoryChanges(
           adventure.state.inventory,
           plan.inventoryChanges,
+          adventure.state.campaignItems,
         );
         if (plan.mechanic) {
           validateMechanic(adventure, plan.mechanic);
@@ -318,7 +334,7 @@ export class AdventureService {
         combatEntry: combatRequest?.entry,
       });
 
-    return result.state;
+    return { state: result.state, combatMode: plan.combatMode };
   }
 
   async endAdventure(sessionId: string, ownerId: string): Promise<AdventureState> {
@@ -403,6 +419,7 @@ function buildOpeningPrompt(
 function buildActionPrompt(
   adventure: AdventureRepositoryResult,
   playerAction: string,
+  participantCombatantIds: string[] = [adventure.state.character.id],
 ): AiMessage[] {
   const { state, rules } = adventure;
   const messages = state.messages.slice(-recentMessageLimit).map((message) => ({
@@ -416,6 +433,9 @@ function buildActionPrompt(
     currentScene: state.session.currentScene,
     recentMessages: messages,
     player: describeCombatant(state.character, rules),
+    selectedParticipants: state.combatants
+      .filter((combatant) => participantCombatantIds.includes(combatant.id))
+      .map((combatant) => ({ id: combatant.id, name: combatant.name, kind: combatant.kind })),
     otherCombatants: state.combatants
       .filter((combatant) => combatant.id !== state.character.id)
       .map((combatant) => ({
@@ -423,6 +443,9 @@ function buildActionPrompt(
         id: combatant.id,
       })),
     inventory: state.inventory,
+    campaignItems: state.campaignItems,
+    currencyName: state.currencyName,
+    wallet: state.wallets[state.character.id],
     recentEvents: state.events.slice(-eventContextLimit).map((event) => ({
       type: event.type,
       title: event.title,
@@ -457,6 +480,10 @@ function buildActionPrompt(
         maximumCount: 5,
         operations: ['ADD', 'REMOVE'],
         quantity: { integer: true, minimum: 1, maximum: 10 },
+      },
+      combatMode: {
+        allowedForms: [null, 'START', 'END'],
+        description: 'START begins combat only when danger clearly requires turn-based combat; END returns to free narration.',
         fields: ['operation', 'name', 'quantity', 'reason'],
         removeOnlyItemsInSuppliedInventory: true,
       },
@@ -470,6 +497,8 @@ function buildActionPrompt(
       'Never provide a die result, total, success, failure, damage, HP change, or direct stat edit.',
       'Do not use inventoryChanges for anything except a plausible item gained or consumed in the fiction.',
       'Do not create a combatant unless the story needs a named NPC or creature.',
+      'Set combatMode to START only when the scene enters a clear combat encounter.',
+      'Set combatMode to END only when the combat encounter has ended.',
     ],
   };
 
@@ -527,17 +556,30 @@ function parseAdventurePlan(content: string, allowMechanics: boolean): Adventure
     ? undefined
     : parseMechanic(value.mechanic);
   const inventoryChanges = parseInventoryChanges(value.inventoryChanges);
+  const combatMode =
+    value.combatMode === undefined || value.combatMode === null
+      ? undefined
+      : value.combatMode === 'START' || value.combatMode === 'END'
+        ? value.combatMode
+        : (() => {
+            throw new InvalidAiResponseError('The AI returned an invalid combat mode.');
+          })();
 
   if (!allowMechanics && (mechanic || inventoryChanges.length > 0)) {
     throw new InvalidAiResponseError('Opening response included unsupported mechanics.');
   }
 
-  return { narration, summary, events, combatant, mechanic, inventoryChanges };
+  return { narration, summary, events, combatant, mechanic, inventoryChanges, combatMode };
 }
 
 function parseNarrationPlan(content: string): NarrationPlan {
   const value = parseJsonObject(content);
-  if (value.mechanic !== undefined || value.inventoryChanges !== undefined || value.combatant !== undefined) {
+  if (
+    value.mechanic !== undefined ||
+    value.inventoryChanges !== undefined ||
+    value.combatant !== undefined ||
+    value.combatMode !== undefined
+  ) {
     throw new InvalidAiResponseError('Consequence response attempted to change game mechanics.');
   }
   return {
@@ -731,6 +773,7 @@ function makeCombatant(
 function applyInventoryChanges(
   current: InventoryItem[],
   changes: InventoryChange[],
+  catalog: CampaignItem[],
 ): InventoryItem[] {
   const next = structuredClone(current);
 
@@ -739,6 +782,17 @@ function applyInventoryChanges(
       (item) => item.name.toLocaleLowerCase() === change.name.toLocaleLowerCase(),
     );
     if (change.operation === 'ADD') {
+      const catalogItem = catalog.find((item) =>
+        item.name.toLocaleLowerCase() === change.name.toLocaleLowerCase() && item.isActive);
+      if (!catalogItem) {
+        throw new InvalidAiResponseError('The AI proposed an item that is not in the campaign catalog.');
+      }
+      if (
+        catalogItem.availableQuantity !== undefined &&
+        change.quantity > catalogItem.availableQuantity
+      ) {
+        throw new InvalidAiResponseError('The AI proposed an unavailable quantity of a campaign item.');
+      }
       if (index >= 0) {
         if (next[index].quantity + change.quantity > 99) {
           throw new InvalidAiResponseError('The AI proposed exceeding the item quantity limit.');
@@ -748,7 +802,16 @@ function applyInventoryChanges(
         if (next.length >= 30) {
           throw new InvalidAiResponseError('The AI proposed exceeding the inventory item limit.');
         }
-        next.push({ id: randomUUID(), name: change.name, quantity: change.quantity });
+        next.push({
+          id: randomUUID(),
+          name: catalogItem.name,
+          quantity: change.quantity,
+          description: catalogItem.description,
+          category: catalogItem.category,
+          weight: catalogItem.weight,
+          state: 'NORMAL',
+          catalogItemId: catalogItem.id,
+        });
       }
       continue;
     }

@@ -27,6 +27,8 @@ async function createCombatFixture(): Promise<MemoryGameRepository> {
     campaignName: 'Combate de teste',
     theme: 'Arena',
     characterId: created.character.id,
+    characterIds: [created.character.id],
+    mode: 'solo',
     rules: defaultRules,
     playerMessage: 'Tema escolhido: Arena',
     openingNarration: 'A arena se fecha.',

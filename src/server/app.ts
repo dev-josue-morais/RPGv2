@@ -215,6 +215,105 @@ export function createApp(
     });
   });
 
+  app.get('/api/campaigns/:campaignId/items', async (request, response) => {
+    response.json({
+      items: await repository.listCampaignItems(
+        request.params.campaignId,
+        authenticatedUserId(response),
+      ),
+    });
+  });
+
+  app.post('/api/campaigns/:campaignId/items', async (request, response) => {
+    if (!isRecord(request.body) || typeof request.body.name !== 'string') {
+      response.status(400).json({ error: 'Informe o nome do item.' });
+      return;
+    }
+    const item = await repository.upsertCampaignItem(
+      request.params.campaignId,
+      authenticatedUserId(response),
+      {
+        name: request.body.name,
+        id: typeof request.body.id === 'string' ? request.body.id : undefined,
+        description: typeof request.body.description === 'string' ? request.body.description : '',
+        category: typeof request.body.category === 'string' ? request.body.category : 'GERAL',
+        weight: typeof request.body.weight === 'number' ? request.body.weight : undefined,
+        availableQuantity: typeof request.body.availableQuantity === 'number'
+          ? request.body.availableQuantity
+          : undefined,
+        properties: isRecord(request.body.properties) ? request.body.properties : undefined,
+        isActive: request.body.isActive !== false,
+      },
+    );
+    realtime.publish(request.params.campaignId, 'CAMPAIGN_ROSTER_UPDATED', { item });
+    response.status(201).json({ item });
+  });
+
+  app.delete('/api/campaigns/:campaignId/items/:itemId', async (request, response) => {
+    await repository.removeCampaignItem(
+      request.params.campaignId,
+      authenticatedUserId(response),
+      request.params.itemId,
+    );
+    realtime.publish(
+      request.params.campaignId,
+      'CAMPAIGN_ROSTER_UPDATED',
+      { itemId: request.params.itemId, removed: true },
+    );
+    response.json({ removed: true });
+  });
+
+  app.post('/api/adventures/:sessionId/inventory', async (request, response) => {
+    if (
+      !isRecord(request.body) ||
+      typeof request.body.combatantId !== 'string' ||
+      typeof request.body.itemId !== 'string' ||
+      typeof request.body.quantity !== 'number'
+    ) {
+      response.status(400).json({ error: 'Informe a ficha, o item e a quantidade.' });
+      return;
+    }
+    const ownerId = authenticatedUserId(response);
+    const adventure = await adventures.getAdventure(request.params.sessionId, ownerId);
+    const state = await repository.updateCharacterInventory(
+      adventure.campaign.id,
+      request.params.sessionId,
+      ownerId,
+      request.body.combatantId,
+      request.body.itemId,
+      request.body.quantity,
+      typeof request.body.state === 'string' ? request.body.state : 'NORMAL',
+      typeof request.body.reason === 'string' ? request.body.reason : 'Alteração administrativa',
+    );
+    realtime.publish(adventure.campaign.id, 'ADVENTURE_ACTION', { adventure: state }, request.params.sessionId);
+    response.json({ adventure: state });
+  });
+
+  app.post('/api/adventures/:sessionId/wallet', async (request, response) => {
+    if (
+      !isRecord(request.body) ||
+      typeof request.body.combatantId !== 'string' ||
+      typeof request.body.amount !== 'number' ||
+      (request.body.kind !== 'RECEIVE' && request.body.kind !== 'SPEND')
+    ) {
+      response.status(400).json({ error: 'Informe a ficha, o valor e o tipo de movimentação.' });
+      return;
+    }
+    const ownerId = authenticatedUserId(response);
+    const adventure = await adventures.getAdventure(request.params.sessionId, ownerId);
+    const state = await repository.updateCharacterWallet(
+      adventure.campaign.id,
+      request.params.sessionId,
+      ownerId,
+      request.body.combatantId,
+      request.body.amount,
+      request.body.kind,
+      typeof request.body.reason === 'string' ? request.body.reason : 'Alteração administrativa',
+    );
+    realtime.publish(adventure.campaign.id, 'ADVENTURE_ACTION', { adventure: state }, request.params.sessionId);
+    response.json({ adventure: state });
+  });
+
   app.post('/api/campaigns/:campaignId/characters', async (request, response) => {
     if (!isRecord(request.body) || typeof request.body.characterId !== 'string') {
       response.status(400).json({ error: 'Selecione uma ficha disponível.' });
@@ -310,29 +409,6 @@ export function createApp(
     });
   });
 
-  app.post('/api/adventures/:sessionId/combat/start', async (request, response) => {
-    const manualInitiatives: Record<string, number> = {};
-    if (isRecord(request.body) && isRecord(request.body.manualInitiatives)) {
-      for (const [combatantId, value] of Object.entries(request.body.manualInitiatives)) {
-        if (typeof value === 'number' && Number.isInteger(value)) {
-          manualInitiatives[combatantId] = value;
-        }
-      }
-    }
-    const combat = await combats.startCombat(
-      request.params.sessionId,
-      authenticatedUserId(response),
-      manualInitiatives,
-    );
-    realtime.publish(
-      combat.campaignId,
-      'COMBAT_STARTED',
-      { combat },
-      combat.adventureId,
-    );
-    response.status(201).json({ combat });
-  });
-
   app.post('/api/adventures/:sessionId/combat/advance', async (request, response) => {
     const combat = await combats.advanceTurn(
       request.params.sessionId,
@@ -341,20 +417,6 @@ export function createApp(
     realtime.publish(
       combat.campaignId,
       'COMBAT_TURN_ADVANCED',
-      { combat },
-      combat.adventureId,
-    );
-    response.json({ combat });
-  });
-
-  app.post('/api/adventures/:sessionId/combat/end', async (request, response) => {
-    const combat = await combats.endCombat(
-      request.params.sessionId,
-      authenticatedUserId(response),
-    );
-    realtime.publish(
-      combat.campaignId,
-      'COMBAT_ENDED',
       { combat },
       combat.adventureId,
     );
@@ -407,7 +469,6 @@ export function createApp(
     if (
       !isRecord(request.body) ||
       typeof request.body.action !== 'string' ||
-      typeof request.body.combatantId !== 'string' ||
       request.body.action.trim().length < 1 ||
       request.body.action.trim().length > 2000
     ) {
@@ -416,6 +477,19 @@ export function createApp(
     }
 
     const ownerId = authenticatedUserId(response);
+    const combatantIds = Array.isArray(request.body.combatantIds)
+      ? Array.from(new Set(request.body.combatantIds.filter(
+          (combatantId): combatantId is string =>
+            typeof combatantId === 'string' && combatantId.length > 0,
+        )))
+      : typeof request.body.combatantId === 'string'
+        ? [request.body.combatantId]
+        : [];
+    if (combatantIds.length === 0 || combatantIds.length > 20) {
+      response.status(400).json({ error: 'Selecione pelo menos uma ficha disponível.' });
+      return;
+    }
+    const activeCombatantId = combatantIds[0];
     const requestId =
       typeof request.body.requestId === 'string' &&
       /^.{16,128}$/.test(request.body.requestId)
@@ -434,11 +508,13 @@ export function createApp(
       response.json({ adventure: existing });
       return;
     }
-    await adventures.assertCanControlCharacter(
-      request.params.sessionId,
-      ownerId,
-      request.body.combatantId,
-    );
+    for (const combatantId of combatantIds) {
+      await adventures.assertCanControlCharacter(
+        request.params.sessionId,
+        ownerId,
+        combatantId,
+      );
+    }
     if (!(await consumeAiBudget(ownerId, response, repository, aiRequestTimes))) {
       return;
     }
@@ -449,23 +525,27 @@ export function createApp(
     let reservedCombat: CombatState | undefined;
     let combatEntry: CombatHistoryEntry | undefined;
     if (activeCombat?.status === 'ACTIVE') {
+      if (combatantIds.length !== 1) {
+        response.status(409).json({ error: 'Durante o combate, selecione apenas a ficha que possui o turno ativo.' });
+        return;
+      }
       reservedCombat = await combats.assertCanAct(
         request.params.sessionId,
         ownerId,
-        request.body.combatantId,
+        activeCombatantId,
       );
       reservedCombat = await combats.reserveTurn(
         request.params.sessionId,
         ownerId,
-        request.body.combatantId,
+        activeCombatantId,
         requestId,
       );
       combatEntry = {
         id: randomUUID(),
         round: reservedCombat.round,
-        combatantId: request.body.combatantId,
+        combatantId: activeCombatantId,
         combatantName:
-          reservedCombat.combatants.find((item) => item.id === request.body.combatantId)?.name ??
+          reservedCombat.combatants.find((item) => item.id === activeCombatantId)?.name ??
           'Combatente',
         actorUserId: ownerId,
         action: request.body.action.trim(),
@@ -473,11 +553,12 @@ export function createApp(
       };
     }
     try {
-      const state = await adventures.takeAction(
+      const actionResult = await adventures.takeAction(
         request.params.sessionId,
         request.body.action,
         ownerId,
-        request.body.combatantId,
+        activeCombatantId,
+        combatantIds,
         requestId,
         reservedCombat && combatEntry
           ? {
@@ -487,6 +568,30 @@ export function createApp(
             }
           : undefined,
       );
+      const state = actionResult.state;
+      if (actionResult.combatMode === 'START') {
+        const existing = await combats.getCombat(request.params.sessionId, ownerId);
+        if (existing?.status !== 'ACTIVE') {
+          const combat = await combats.startCombat(request.params.sessionId, ownerId);
+          realtime.publish(
+            combat.campaignId,
+            'COMBAT_STARTED',
+            { combat, adventure: state },
+            combat.adventureId,
+          );
+        }
+      } else if (actionResult.combatMode === 'END') {
+        const existing = await combats.getCombat(request.params.sessionId, ownerId);
+        if (existing?.status === 'ACTIVE') {
+          const combat = await combats.endCombat(request.params.sessionId, ownerId);
+          realtime.publish(
+            combat.campaignId,
+            'COMBAT_ENDED',
+            { combat, adventure: state },
+            combat.adventureId,
+          );
+        }
+      }
       if (reservedCombat) {
         const combat = await combats.getCombat(request.params.sessionId, ownerId);
         if (combat) {
@@ -555,6 +660,12 @@ export function createApp(
       if (error.code === 'P2021' || error.code === 'P2022') {
         response.status(503).json({
           error: 'O esquema do banco está desatualizado para esta versão. Confira as migrations pendentes antes de continuar.',
+        });
+        return;
+      }
+      if (error.code === 'P2028') {
+        response.status(503).json({
+          error: 'A criação da aventura demorou demais no banco. Tente novamente; nenhum estado parcial será mantido.',
         });
         return;
       }
@@ -655,7 +766,13 @@ async function consumeAiBudget(
 
 function readAdventureInput(
   value: unknown,
-): { campaignName: string; characterId: string; theme: string } | undefined {
+): {
+  campaignName: string;
+  characterId: string;
+  characterIds: string[];
+  mode: 'solo' | 'group';
+  theme: string;
+} | undefined {
   if (
     !isRecord(value) ||
     typeof value.campaignName !== 'string' ||
@@ -668,9 +785,22 @@ function readAdventureInput(
   ) {
     return undefined;
   }
+  const characterIds = Array.isArray(value.characterIds)
+    ? Array.from(new Set(value.characterIds.filter(
+        (characterId): characterId is string => typeof characterId === 'string' && characterId.length > 0,
+      )))
+    : [value.characterId];
+  if (!characterIds.includes(value.characterId)) {
+    characterIds.unshift(value.characterId);
+  }
+  if (characterIds.length === 0 || characterIds.length > 20) {
+    return undefined;
+  }
   return {
     campaignName: value.campaignName,
     characterId: value.characterId,
+    characterIds,
+    mode: value.mode === 'group' ? 'group' : 'solo',
     theme: value.theme,
   };
 }

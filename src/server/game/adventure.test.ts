@@ -206,8 +206,24 @@ test('runs a campaign from its opening through checks, combat, inventory, and co
       }),
     });
     assert.equal(createResponse.status, 201);
-    const created = await createResponse.json() as { adventure: { session: { id: string }; combatants: unknown[] } };
+    const created = await createResponse.json() as {
+      adventure: {
+        campaign: { id: string };
+        session: { id: string };
+        combatants: unknown[];
+      };
+    };
     const sessionId = created.adventure.session.id;
+    await repository.upsertCampaignItem(
+      created.adventure.campaign.id,
+      'test-user',
+      {
+        name: 'Tocha seca',
+        description: 'Uma tocha seca encontrada nas pedras.',
+        category: 'Equipamento',
+        isActive: true,
+      },
+    );
     assert.equal(created.adventure.combatants.length, 2);
     assert.equal(await repository.getAdventure(sessionId, 'another-user'), undefined);
     assert.deepEqual(await repository.listAdventures('another-user'), []);

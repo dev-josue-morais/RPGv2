@@ -64,7 +64,8 @@ export default function AdventureGame({
   const [assignmentDraft, setAssignmentDraft] = useState<Record<string, string>>({});
   const [availableCharacters, setAvailableCharacters] = useState<AdventureState['character'][]>([]);
   const [characterToAttach, setCharacterToAttach] = useState('');
-  const [selectedCharacterId, setSelectedCharacterId] = useState('');
+  const [selectedCharacterIds, setSelectedCharacterIds] = useState<string[]>([]);
+  const [viewedCharacterId, setViewedCharacterId] = useState<string>();
   const [expandedCharacterId, setExpandedCharacterId] = useState<string>();
   const [savingRoster, setSavingRoster] = useState(false);
   const [creatingInvite, setCreatingInvite] = useState(false);
@@ -76,6 +77,8 @@ export default function AdventureGame({
   const [realtimeStatus, setRealtimeStatus] = useState<'connecting' | 'connected' | 'reconnecting'>('connecting');
   const [combat, setCombat] = useState<CombatState>();
   const [combatLoading, setCombatLoading] = useState(false);
+  const [newItemName, setNewItemName] = useState('');
+  const [newItemDescription, setNewItemDescription] = useState('');
   const historyEnd = useRef<HTMLDivElement>(null);
   const realtimeSequence = useRef(0);
   const realtimeSeen = useRef(new Set<string>());
@@ -218,15 +221,16 @@ export default function AdventureGame({
   async function sendAction(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
     const playerAction = action.trim();
-    if (!playerAction || !selectedCharacterId || sending || adventure.session.status !== 'ACTIVE') {
+    if (selectedCharacterIds.length === 0 || !playerAction || sending || adventure.session.status !== 'ACTIVE') {
       return;
     }
+    const activeCombatantId = selectedCharacterIds[0];
 
     setSending(true);
     setError(undefined);
     try {
       const requestId = globalThis.crypto.randomUUID();
-      const activeCombatant = combat?.combatants.find((item) => item.id === selectedCharacterId);
+      const activeCombatant = combat?.combatants.find((item) => item.id === activeCombatantId);
       if (
         combat?.status === 'ACTIVE' &&
         activeCombatant &&
@@ -239,7 +243,7 @@ export default function AdventureGame({
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
               action: playerAction,
-              combatantId: selectedCharacterId,
+              combatantId: activeCombatantId,
               requestId,
             }),
           },
@@ -254,7 +258,8 @@ export default function AdventureGame({
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
               action: playerAction,
-              combatantId: selectedCharacterId,
+              combatantId: activeCombatantId,
+              combatantIds: selectedCharacterIds,
               requestId,
             }),
           },
@@ -289,6 +294,34 @@ export default function AdventureGame({
     }
   }
 
+  async function createCampaignItem(): Promise<void> {
+    const name = newItemName.trim();
+    if (!name) return;
+    try {
+      const response = await apiFetch(
+        `/api/campaigns/${encodeURIComponent(adventure.campaign.id)}/items`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ name, description: newItemDescription.trim(), category: 'GERAL' }),
+        },
+      );
+      const body = await readResponse<{ item: { id: string } }>(response);
+      if (body.item) {
+        setNewItemName('');
+        setNewItemDescription('');
+        const adventureResponse = await apiFetch(
+          `/api/adventures/${encodeURIComponent(adventure.session.id)}`,
+        );
+        const adventureBody = await readResponse<{ adventure: AdventureState }>(adventureResponse);
+        setAdventure(adventureBody.adventure);
+        onUpdate(adventureBody.adventure);
+      }
+    } catch (itemError) {
+      setMemberError(itemError instanceof Error ? itemError.message : 'Não foi possível cadastrar o item.');
+    }
+  }
+
   async function loadCombat(): Promise<void> {
     setCombatLoading(true);
     try {
@@ -299,23 +332,6 @@ export default function AdventureGame({
       setCombat(body.combat ?? undefined);
     } catch {
       setCombat(undefined);
-    } finally {
-      setCombatLoading(false);
-    }
-  }
-
-  async function startCombat(): Promise<void> {
-    setCombatLoading(true);
-    setError(undefined);
-    try {
-      const response = await apiFetch(
-        `/api/adventures/${encodeURIComponent(adventure.session.id)}/combat/start`,
-        { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' },
-      );
-      const body = await readResponse<{ combat: CombatState }>(response);
-      setCombat(body.combat);
-    } catch (combatError) {
-      setError(combatError instanceof Error ? combatError.message : 'Não foi possível iniciar o combate.');
     } finally {
       setCombatLoading(false);
     }
@@ -333,23 +349,6 @@ export default function AdventureGame({
       setCombat(body.combat);
     } catch (combatError) {
       setError(combatError instanceof Error ? combatError.message : 'Não foi possível avançar o turno.');
-    } finally {
-      setCombatLoading(false);
-    }
-  }
-
-  async function endCombat(): Promise<void> {
-    setCombatLoading(true);
-    setError(undefined);
-    try {
-      const response = await apiFetch(
-        `/api/adventures/${encodeURIComponent(adventure.session.id)}/combat/end`,
-        { method: 'POST' },
-      );
-      await readResponse<{ combat: CombatState }>(response);
-      setCombat(undefined);
-    } catch (combatError) {
-      setError(combatError instanceof Error ? combatError.message : 'Não foi possível encerrar o combate.');
     } finally {
       setCombatLoading(false);
     }
@@ -543,9 +542,9 @@ export default function AdventureGame({
     0,
     Math.min(
       100,
-      ((adventure.combatants.find((character) => character.id === selectedCharacterId)?.currentHp ??
+      ((adventure.combatants.find((character) => character.id === selectedCharacterIds[0])?.currentHp ??
         adventure.character.currentHp) /
-        (adventure.combatants.find((character) => character.id === selectedCharacterId)?.maxHp ??
+        (adventure.combatants.find((character) => character.id === selectedCharacterIds[0])?.maxHp ??
           adventure.character.maxHp)) *
         100,
     ),
@@ -558,9 +557,10 @@ export default function AdventureGame({
     (isLeader || controller?.userId === currentUserId),
   ) ?? [];
   const activeCharacter =
-    adventure.combatants.find((character) => character.id === selectedCharacterId) ??
+    adventure.combatants.find((character) => character.id === viewedCharacterId) ??
     adventure.character;
-  const activeInventory = adventure.combatantInventories[selectedCharacterId] ?? adventure.inventory;
+  const activeInventory =
+    adventure.combatantInventories[activeCharacter.id] ?? adventure.inventory;
   const selectableCharacters = combat?.status === 'ACTIVE'
     ? adventure.combatants.filter((character) => {
         if (character.id !== combat.activeCombatantId) return false;
@@ -573,10 +573,22 @@ export default function AdventureGame({
 
   useEffect(() => {
     const allowedIds = selectableCharacters.map((character) => character.id);
-    setSelectedCharacterId((current) =>
-      allowedIds.includes(current) ? current : allowedIds[0] ?? '',
+    setSelectedCharacterIds((current) =>
+      combat?.status === 'ACTIVE'
+        ? allowedIds.filter((id) => id === current[0] || id === combat.activeCombatantId)
+        : allowedIds.filter((id) => current.includes(id)).length > 0
+          ? allowedIds.filter((id) => current.includes(id))
+          : allowedIds,
     );
   }, [roster, participants, currentUserId, combat?.activeCombatantId, combat?.status]);
+
+  useEffect(() => {
+    setViewedCharacterId((current) =>
+      adventure.combatants.some((character) => character.id === current)
+        ? current
+        : adventure.combatants[0]?.id,
+    );
+  }, [adventure.combatants]);
 
   return (
     <main className="game-shell">
@@ -657,11 +669,73 @@ export default function AdventureGame({
           </button>
         </div>
       </section>
+      <section className="character-selector" aria-label="Selecionar personagem">
+        <span className="adventure-kicker">PERSONAGENS DA CAMPANHA</span>
+        <div>
+          {adventure.combatants.filter((character) => character.kind === 'PLAYER').map((character) => {
+            const controller = roster?.characters.find(
+              (entry) => entry.character.id === character.id,
+            )?.controller;
+            const controlled = isLeader || controller?.userId === currentUserId;
+            return (
+              <button
+                type="button"
+                key={character.id}
+                className={[
+                  'character-selector-item',
+                  viewedCharacterId === character.id ? 'is-selected' : '',
+                  controlled ? 'is-controlled' : '',
+                ].filter(Boolean).join(' ')}
+                onClick={() => setViewedCharacterId(character.id)}
+              >
+                <strong>{character.name}</strong>
+                <small>
+                  {controlled ? 'Seu personagem' : 'Outro participante'} · HP {character.currentHp}/{character.maxHp}
+                </small>
+              </button>
+            );
+          })}
+        </div>
+      </section>
 
       {adventure.storageMode === 'memory' && (
         <p className="game-storage-warning">
           Esta aventura está em memória temporária. Configure Supabase para preservá-la após reiniciar o servidor.
         </p>
+      )}
+      {isLeader && (
+        <section className="campaign-items-panel" aria-label="Itens da campanha">
+          <div>
+            <span className="adventure-kicker">CATÁLOGO DA CAMPANHA</span>
+            <h2>Itens disponíveis</h2>
+          </div>
+          <div className="campaign-item-list">
+            {adventure.campaignItems.map((item) => (
+              <div key={item.id}>
+                <strong>{item.name}</strong>
+                <small>{item.category}{item.description ? ` · ${item.description}` : ''}</small>
+              </div>
+            ))}
+            {adventure.campaignItems.length === 0 && (
+              <p>Nenhum item cadastrado. Cadastre o cantil ou outro item da campanha.</p>
+            )}
+          </div>
+          <div className="campaign-item-form">
+            <input
+              value={newItemName}
+              onChange={(event) => setNewItemName(event.target.value)}
+              placeholder="Nome do item"
+            />
+            <input
+              value={newItemDescription}
+              onChange={(event) => setNewItemDescription(event.target.value)}
+              placeholder="Descrição"
+            />
+            <button type="button" className="adventure-secondary" onClick={() => void createCampaignItem()}>
+              Cadastrar item
+            </button>
+          </div>
+        </section>
       )}
       <section className="combat-panel" aria-label="Sistema de combate">
         <div className="combat-panel-heading">
@@ -669,39 +743,6 @@ export default function AdventureGame({
             <span className="adventure-kicker">COMBATE</span>
             <h2>{combat?.status === 'ACTIVE' ? `Rodada ${combat.round}` : 'Modo narrativo livre'}</h2>
           </div>
-          {isLeader && (
-            <div className="combat-admin-actions">
-              {combat?.status !== 'ACTIVE' ? (
-                <button
-                  className="adventure-primary"
-                  type="button"
-                  onClick={() => void startCombat()}
-                  disabled={combatLoading || adventure.session.status !== 'ACTIVE'}
-                >
-                  Iniciar combate
-                </button>
-              ) : (
-                <>
-                  <button
-                    className="adventure-secondary"
-                    type="button"
-                    onClick={() => void advanceCombat()}
-                    disabled={combatLoading}
-                  >
-                    Avançar turno
-                  </button>
-                  <button
-                    className="adventure-secondary"
-                    type="button"
-                    onClick={() => void endCombat()}
-                    disabled={combatLoading}
-                  >
-                    Encerrar combate
-                  </button>
-                </>
-              )}
-            </div>
-          )}
         </div>
 
         {combat?.status === 'ACTIVE' && (
@@ -899,17 +940,34 @@ export default function AdventureGame({
 
           {adventure.session.status === 'ACTIVE' && selectableCharacters.length > 0 ? (
             <form className="action-composer" onSubmit={(event) => void sendAction(event)}>
-              <label htmlFor="active-character">Personagem que age</label>
-              <select
-                id="active-character"
-                value={selectedCharacterId}
-                onChange={(event) => setSelectedCharacterId(event.target.value)}
-                disabled={sending}
-              >
+              <fieldset className="action-character-picker">
+                <legend>Fichas que participam desta ação</legend>
+                <div>
                 {selectableCharacters.map((character) => (
-                  <option key={character.id} value={character.id}>{character.name}</option>
+                  <label key={character.id}>
+                    <input
+                      type="checkbox"
+                      checked={selectedCharacterIds.includes(character.id)}
+                      disabled={
+                        sending ||
+                        (combat?.status === 'ACTIVE' && character.id !== combat.activeCombatantId)
+                      }
+                      onChange={(event) => {
+                        setSelectedCharacterIds((current) =>
+                          event.target.checked
+                            ? [...current, character.id]
+                            : current.filter((id) => id !== character.id),
+                        );
+                      }}
+                    />
+                    <span>
+                      <strong>{character.name}</strong>
+                      <small>HP {character.currentHp}/{character.maxHp}</small>
+                    </span>
+                  </label>
                 ))}
-              </select>
+                </div>
+              </fieldset>
               <label htmlFor="player-action">O que você faz?</label>
               <textarea
                 id="player-action"
@@ -925,7 +983,7 @@ export default function AdventureGame({
                 <button
                   className="adventure-primary"
                   type="submit"
-                  disabled={sending || action.trim().length === 0 || !selectedCharacterId}
+                  disabled={sending || action.trim().length === 0 || selectedCharacterIds.length === 0}
                 >
                   {sending ? 'Aguarde…' : 'Enviar ação'}
                   <span aria-hidden="true">→</span>
@@ -980,14 +1038,24 @@ export default function AdventureGame({
                   </div>
                 </>
               ) : activeInventory.length > 0 ? (
-                <ul className="inventory-list">
-                  {activeInventory.map((item) => (
-                    <li key={item.id}>
-                      <span>{item.name}</span>
-                      <strong>×{item.quantity}</strong>
-                    </li>
-                  ))}
-                </ul>
+                <>
+                  <p className="wallet-balance">
+                    <span>{adventure.wallets[activeCharacter.id]?.currencyName ?? adventure.currencyName}</span>
+                    <strong>{adventure.wallets[activeCharacter.id]?.balance ?? 0}</strong>
+                  </p>
+                  <ul className="inventory-list">
+                    {activeInventory.map((item) => (
+                      <li key={item.id}>
+                        <span>
+                          {item.name}
+                          {item.state && item.state !== 'NORMAL' ? ` · ${item.state}` : ''}
+                          {item.description ? <small>{item.description}</small> : null}
+                        </span>
+                        <strong>×{item.quantity}</strong>
+                      </li>
+                    ))}
+                  </ul>
+                </>
               ) : (
                 <p className="sidebar-empty">Sua mochila ainda está vazia.</p>
               )}

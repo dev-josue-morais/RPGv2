@@ -12,6 +12,8 @@ import type {
   AdventureMechanicDisplay,
   AdventureState,
   InventoryItem,
+  CampaignItem,
+  CharacterWallet,
 } from '../../shared/game/adventure.js';
 import {
   defaultRules,
@@ -57,6 +59,8 @@ export interface CreateAdventureInput {
   campaignName: string;
   theme: string;
   characterId: string;
+  characterIds: string[];
+  mode: 'solo' | 'group';
   rules: GameRules;
   playerMessage: string;
   openingNarration: string;
@@ -160,6 +164,8 @@ const adventureInclude = {
         include: { attributes: true, skills: true, inventory: true },
         orderBy: { createdAt: 'asc' },
       },
+      items: { where: { isActive: true }, orderBy: { name: 'asc' } },
+      wallets: { include: { movements: { orderBy: { createdAt: 'desc' } } } },
     },
   },
   messages: { orderBy: { createdAt: 'asc' } },
@@ -177,7 +183,7 @@ interface AdventureCombatantRecord {
   shieldBonus: number;
   attributes: Array<{ code: string; value: number }>;
   skills: Array<{ code: string; rank: number }>;
-  inventory: Array<{ id: string; name: string; quantity: number }>;
+  inventory: Array<{ id: string; name: string; quantity: number; state: string; catalogItemId: string | null }>;
 }
 
 interface AdventureRecord {
@@ -190,8 +196,11 @@ interface AdventureRecord {
   campaign: {
     id: string;
     name: string;
+    currencyName: string;
     ruleSet: RuleSetRecord;
     combatants: AdventureCombatantRecord[];
+    items: CampaignItem[];
+    wallets: CharacterWallet[];
   };
   messages: Array<{
     id: string;
@@ -297,6 +306,11 @@ export interface GameRepository {
     now: Date,
   ): Promise<CampaignRosterView>;
   assertCanControlCampaignCharacter(sessionId: string, userId: string, combatantId: string): Promise<void>;
+  listCampaignItems(campaignId: string, userId: string): Promise<CampaignItem[]>;
+  upsertCampaignItem(campaignId: string, userId: string, item: Omit<CampaignItem, 'id'> & { id?: string }): Promise<CampaignItem>;
+  removeCampaignItem(campaignId: string, userId: string, itemId: string): Promise<void>;
+  updateCharacterInventory(campaignId: string, sessionId: string, userId: string, combatantId: string, itemId: string, quantity: number, state: string, reason: string): Promise<AdventureState>;
+  updateCharacterWallet(campaignId: string, sessionId: string, userId: string, combatantId: string, amount: number, kind: 'RECEIVE' | 'SPEND', reason: string): Promise<AdventureState>;
 }
 
 export class MissingDefaultRulesError extends Error {
@@ -320,6 +334,7 @@ export class MemoryGameRepository implements GameRepository {
   private readonly campaignRosterLocks = new Map<string, string>();
   private readonly combats = new Map<string, CombatState>();
   private readonly actionRequests = new Map<string, AdventureState>();
+  private readonly campaignItems = new Map<string, CampaignItem[]>();
   private readonly campaignInvites = new Map<string, {
     view: CampaignInviteView;
     tokenHash: string;
@@ -385,20 +400,29 @@ export class MemoryGameRepository implements GameRepository {
   }
 
   async createAdventure(input: CreateAdventureInput): Promise<AdventureRepositoryResult> {
-    const character = this.combatants.get(input.characterId);
+    const ids = input.characterIds?.length ? input.characterIds : [input.characterId];
+    const characters = ids.map((id) => this.combatants.get(id));
     if (
-      !character ||
-      character.kind !== 'PLAYER' ||
-      this.combatantOwners.get(character.id) !== input.ownerId ||
-      this.characterCampaigns.has(character.id) ||
-      this.combatantRules.get(character.id) !== input.rules.id
+      characters.length === 0 ||
+      characters.some((character) =>
+        !character ||
+        character.kind !== 'PLAYER' ||
+        this.combatantOwners.get(character.id) !== input.ownerId ||
+        this.characterCampaigns.has(character.id) ||
+        this.combatantRules.get(character.id) !== input.rules.id)
     ) {
-      throw new Error('O personagem selecionado não está disponível para uma nova aventura.');
+      throw new Error('Uma das fichas selecionadas não está disponível para uma nova aventura.');
+    }
+    const selectedCharacters = characters as CombatantSheet[];
+    const character =
+      selectedCharacters.find((item) => item.id === input.characterId) ?? selectedCharacters[0];
+    for (const selected of selectedCharacters) {
+      this.characterCampaigns.add(selected.id);
     }
 
     const now = new Date().toISOString();
     const events = input.events.map((event) => createMemoryEvent(event, now));
-    const combatants = [structuredClone(character)];
+    const combatants = selectedCharacters.map((item) => structuredClone(item));
     if (input.combatant) {
       combatants.push(structuredClone(input.combatant.sheet));
       this.combatants.set(
@@ -434,7 +458,7 @@ export class MemoryGameRepository implements GameRepository {
       character: structuredClone(character),
       combatants,
       inventory: [],
-      combatantInventories: { [character.id]: [] },
+      combatantInventories: Object.fromEntries(selectedCharacters.map((item) => [item.id, []])),
       messages: [
         createMemoryMessage('PLAYER', input.playerMessage, [], now, character.id),
         createMemoryMessage('GM', input.openingNarration, [], now),
@@ -442,6 +466,14 @@ export class MemoryGameRepository implements GameRepository {
       events,
       rules: structuredClone(input.rules),
       storageMode: this.storageMode,
+      campaignItems: [],
+      currencyName: 'Moedas',
+      wallets: Object.fromEntries(selectedCharacters.map((item) => [item.id, {
+        combatantId: item.id,
+        balance: 0,
+        currencyName: 'Moedas',
+        movements: [],
+      }])),
     };
     const result = { state, rules: structuredClone(input.rules) };
     this.characterCampaigns.add(character.id);
@@ -584,11 +616,7 @@ export class MemoryGameRepository implements GameRepository {
     this.adventures.set(sessionId, structuredClone(result));
   }
 
-  async getActionRequest(
-    adventureId: string,
-    campaignId: string,
-    requestId: string,
-  ): Promise<AdventureState | undefined> {
+  async getActionRequest(adventureId: string, campaignId: string, requestId: string): Promise<AdventureState | undefined> {
     void campaignId;
     const state = this.actionRequests.get(`${adventureId}:${requestId}`);
     return state ? structuredClone(state) : undefined;
@@ -600,8 +628,7 @@ export class MemoryGameRepository implements GameRepository {
     const participant = this.campaignParticipants
       .get(adventure.state.campaign.id)?.get(ownerId);
     if (!participant || participant.status !== 'ACTIVE') return undefined;
-    const combat = this.combats.get(sessionId);
-    return combat ? structuredClone(combat) : undefined;
+    return this.combats.get(sessionId) ? structuredClone(this.combats.get(sessionId)) : undefined;
   }
 
   async saveCombat(combat: CombatState, ownerId: string, expectedVersion?: number): Promise<CombatState> {
@@ -618,7 +645,6 @@ export class MemoryGameRepository implements GameRepository {
     }
     this.combats.set(combat.adventureId, structuredClone(combat));
     adventure.state.combat = structuredClone(combat);
-    adventure.state.session.updatedAt = combat.updatedAt;
     this.adventures.set(combat.adventureId, structuredClone(adventure));
     return structuredClone(combat);
   }
@@ -626,6 +652,143 @@ export class MemoryGameRepository implements GameRepository {
   async deleteCombat(sessionId: string, ownerId: string): Promise<void> {
     void sessionId;
     void ownerId;
+  }
+
+  async listCampaignItems(campaignId: string, userId: string): Promise<CampaignItem[]> {
+    if (!this.hasActiveParticipant(campaignId, userId)) {
+      throw new CampaignAccessError('Você não participa desta campanha.', 404);
+    }
+    return structuredClone(this.campaignItems.get(campaignId) ?? []);
+  }
+
+  async upsertCampaignItem(
+    campaignId: string,
+    userId: string,
+    item: Omit<CampaignItem, 'id'> & { id?: string },
+  ): Promise<CampaignItem> {
+    this.requireMemoryLeader(campaignId, userId);
+    const items = this.campaignItems.get(campaignId) ?? [];
+    const saved: CampaignItem = {
+      id: item.id ?? randomUUID(),
+      name: item.name,
+      description: item.description,
+      category: item.category,
+      weight: item.weight,
+      availableQuantity: item.availableQuantity,
+      properties: item.properties,
+      isActive: item.isActive,
+    };
+    this.campaignItems.set(
+      campaignId,
+      item.id
+        ? items.map((entry) => entry.id === item.id ? saved : entry)
+        : [...items, saved],
+    );
+    for (const adventure of this.adventures.values()) {
+      if (adventure.state.campaign.id === campaignId) {
+        adventure.state.campaignItems = structuredClone(this.campaignItems.get(campaignId) ?? []);
+        this.adventures.set(adventure.state.session.id, structuredClone(adventure));
+      }
+    }
+    return structuredClone(saved);
+  }
+
+  async removeCampaignItem(campaignId: string, userId: string, itemId: string): Promise<void> {
+    this.requireMemoryLeader(campaignId, userId);
+    this.campaignItems.set(
+      campaignId,
+      (this.campaignItems.get(campaignId) ?? []).filter((item) => item.id !== itemId),
+    );
+    for (const adventure of this.adventures.values()) {
+      if (adventure.state.campaign.id === campaignId) {
+        adventure.state.campaignItems = structuredClone(this.campaignItems.get(campaignId) ?? []);
+      }
+    }
+  }
+
+  async updateCharacterInventory(
+    campaignId: string,
+    sessionId: string,
+    userId: string,
+    combatantId: string,
+    itemId: string,
+    quantity: number,
+    state: string,
+    reason: string,
+  ): Promise<AdventureState> {
+    void reason;
+    const adventure = this.adventures.get(sessionId);
+    if (!adventure || adventure.state.campaign.id !== campaignId) {
+      throw new CampaignAccessError('A aventura não foi encontrada.', 404);
+    }
+    await this.assertCanControlCampaignCharacter(sessionId, userId, combatantId);
+    if (!Number.isInteger(quantity) || quantity < 0) {
+      throw new CampaignAccessError('A quantidade deve ser um inteiro não negativo.', 400);
+    }
+    const item = (this.campaignItems.get(campaignId) ?? []).find((entry) => entry.id === itemId);
+    if (!item) throw new CampaignAccessError('O item não está disponível nesta campanha.', 404);
+    const inventory = adventure.state.combatantInventories[combatantId] ?? [];
+    const existing = inventory.find((entry) => entry.catalogItemId === itemId);
+    if (quantity === 0) {
+      adventure.state.combatantInventories[combatantId] =
+        inventory.filter((entry) => entry.catalogItemId !== itemId);
+    } else if (existing) {
+      existing.quantity = quantity;
+      existing.state = state;
+    } else {
+      inventory.push({
+        id: randomUUID(),
+        name: item.name,
+        quantity,
+        description: item.description,
+        category: item.category,
+        weight: item.weight,
+        state,
+        catalogItemId: itemId,
+      });
+    }
+    this.adventures.set(sessionId, structuredClone(adventure));
+    return structuredClone(adventure.state);
+  }
+
+  async updateCharacterWallet(
+    campaignId: string,
+    sessionId: string,
+    userId: string,
+    combatantId: string,
+    amount: number,
+    kind: 'RECEIVE' | 'SPEND',
+    reason: string,
+  ): Promise<AdventureState> {
+    const adventure = this.adventures.get(sessionId);
+    if (!adventure || adventure.state.campaign.id !== campaignId) {
+      throw new CampaignAccessError('A aventura não foi encontrada.', 404);
+    }
+    await this.assertCanControlCampaignCharacter(sessionId, userId, combatantId);
+    if (!Number.isInteger(amount) || amount <= 0) {
+      throw new CampaignAccessError('O valor deve ser um inteiro positivo.', 400);
+    }
+    const wallet = adventure.state.wallets[combatantId] ?? {
+      combatantId,
+      balance: 0,
+      currencyName: adventure.state.currencyName,
+      movements: [],
+    };
+    if (kind === 'SPEND' && wallet.balance < amount) {
+      throw new CampaignAccessError('Saldo insuficiente.', 409);
+    }
+    wallet.balance += kind === 'RECEIVE' ? amount : -amount;
+    wallet.movements.push({
+      id: randomUUID(),
+      amount,
+      kind,
+      reason,
+      actorUserId: userId,
+      createdAt: new Date().toISOString(),
+    });
+    adventure.state.wallets[combatantId] = wallet;
+    this.adventures.set(sessionId, structuredClone(adventure));
+    return structuredClone(adventure.state);
   }
 
   async reserveCombatTurn(
@@ -1106,6 +1269,77 @@ export class PrismaGameRepository implements GameRepository {
     void ownerId;
   }
 
+  async listCampaignItems(campaignId: string, userId: string): Promise<CampaignItem[]> {
+    const participant = await this.prisma.campaignParticipant.findUnique({ where: { campaignId_userId: { campaignId, userId } } });
+    if (!participant || participant.status !== 'ACTIVE') throw new CampaignAccessError('Voc? n?o participa desta campanha.', 404);
+    const items = await this.prisma.campaignItem.findMany({ where: { campaignId, isActive: true }, orderBy: { name: 'asc' } });
+    return items.map((item: {
+      id: string;
+      name: string;
+      description: string;
+      category: string;
+      weight: number | null;
+      availableQuantity: number | null;
+      properties: Prisma.JsonValue | null;
+      isActive: boolean;
+    }) => ({ id: item.id, name: item.name, description: item.description, category: item.category, weight: item.weight ?? undefined, availableQuantity: item.availableQuantity ?? undefined, properties: readJsonRecord(item.properties) as Record<string, unknown>, isActive: item.isActive }));
+  }
+
+  async upsertCampaignItem(campaignId: string, userId: string, item: Omit<CampaignItem, 'id'> & { id?: string }): Promise<CampaignItem> {
+    const participant = await this.prisma.campaignParticipant.findUnique({ where: { campaignId_userId: { campaignId, userId } } });
+    if (!participant || participant.status !== 'ACTIVE' || participant.role !== 'LEADER') throw new CampaignAccessError('Somente o l?der pode gerenciar itens da campanha.', 403);
+    if (item.id) {
+      const owned = await this.prisma.campaignItem.findFirst({ where: { id: item.id, campaignId } });
+      if (!owned) throw new CampaignAccessError('O item n?o pertence a esta campanha.', 404);
+    }
+    const saved = item.id
+      ? await this.prisma.campaignItem.update({ where: { id: item.id }, data: { name: item.name, description: item.description, category: item.category, weight: item.weight, availableQuantity: item.availableQuantity, properties: item.properties ? jsonInput(item.properties) : undefined, isActive: item.isActive } })
+      : await this.prisma.campaignItem.create({ data: { campaignId, name: item.name, description: item.description, category: item.category, weight: item.weight, availableQuantity: item.availableQuantity, properties: item.properties ? jsonInput(item.properties) : undefined, isActive: item.isActive } });
+    return { id: saved.id, name: saved.name, description: saved.description, category: saved.category, weight: saved.weight ?? undefined, availableQuantity: saved.availableQuantity ?? undefined, properties: readJsonRecord(saved.properties) as Record<string, unknown>, isActive: saved.isActive };
+  }
+
+  async removeCampaignItem(campaignId: string, userId: string, itemId: string): Promise<void> {
+    const participant = await this.prisma.campaignParticipant.findUnique({ where: { campaignId_userId: { campaignId, userId } } });
+    if (!participant || participant.status !== 'ACTIVE' || participant.role !== 'LEADER') throw new CampaignAccessError('Somente o l?der pode remover itens da campanha.', 403);
+    await this.prisma.$transaction(async (transaction: Prisma.TransactionClient) => {
+      const inUse = await transaction.adventureInventoryItem.findFirst({ where: { catalogItemId: itemId, combatant: { campaignId } } });
+      if (inUse) throw new CampaignAccessError('O item n?o pode ser removido enquanto estiver em uma mochila.', 409);
+      await transaction.campaignItem.deleteMany({ where: { id: itemId, campaignId } });
+    });
+  }
+
+  async updateCharacterInventory(campaignId: string, sessionId: string, userId: string, combatantId: string, itemId: string, quantity: number, state: string, reason: string): Promise<AdventureState> {
+    if (!Number.isInteger(quantity) || quantity < 0) throw new CampaignAccessError('A quantidade deve ser um inteiro n?o negativo.', 400);
+    await this.assertCanControlCampaignCharacter(sessionId, userId, combatantId);
+    return this.prisma.$transaction(async (transaction: Prisma.TransactionClient) => {
+      const item = await transaction.campaignItem.findFirst({ where: { id: itemId, campaignId, isActive: true } });
+      if (!item) throw new CampaignAccessError('O item n?o est? dispon?vel nesta campanha.', 404);
+      const existing = await transaction.adventureInventoryItem.findFirst({ where: { combatantId, catalogItemId: itemId } });
+      if (quantity === 0) await transaction.adventureInventoryItem.deleteMany({ where: { combatantId, catalogItemId: itemId } });
+      else if (existing) await transaction.adventureInventoryItem.update({ where: { id: existing.id }, data: { quantity, state, name: item.name } });
+      else await transaction.adventureInventoryItem.create({ data: { combatantId, catalogItemId: itemId, name: item.name, quantity, state } });
+      await transaction.itemMovement.create({ data: { campaignId, itemId, combatantId, quantity, operation: quantity === 0 ? 'REMOVE' : 'SET', reason, actorUserId: userId } });
+      const record = await this.loadAdventure(sessionId, userId, transaction);
+      if (!record) throw new CampaignAccessError('A aventura n?o foi encontrada.', 404);
+      return mapAdventureRecord(record, this.storageMode).state;
+    });
+  }
+
+  async updateCharacterWallet(campaignId: string, sessionId: string, userId: string, combatantId: string, amount: number, kind: 'RECEIVE' | 'SPEND', reason: string): Promise<AdventureState> {
+    if (!Number.isInteger(amount) || amount <= 0) throw new CampaignAccessError('O valor deve ser um inteiro positivo.', 400);
+    await this.assertCanControlCampaignCharacter(sessionId, userId, combatantId);
+    return this.prisma.$transaction(async (transaction: Prisma.TransactionClient) => {
+      const wallet = await transaction.characterWallet.findUnique({ where: { combatantId } });
+      if (!wallet) throw new CampaignAccessError('A carteira da ficha n?o foi encontrada.', 404);
+      if (kind === 'SPEND' && wallet.balance < amount) throw new CampaignAccessError('Saldo insuficiente.', 409);
+      await transaction.characterWallet.update({ where: { id: wallet.id }, data: { balance: kind === 'RECEIVE' ? wallet.balance + amount : wallet.balance - amount } });
+      await transaction.moneyMovement.create({ data: { campaignId, walletId: wallet.id, combatantId, amount, kind, reason, actorUserId: userId } });
+      const record = await this.loadAdventure(sessionId, userId, transaction);
+      if (!record) throw new CampaignAccessError('A aventura n?o foi encontrada.', 404);
+      return mapAdventureRecord(record, this.storageMode).state;
+    });
+  }
+
   async getActionRequest(
     adventureId: string,
     campaignId: string,
@@ -1412,6 +1646,20 @@ export class PrismaGameRepository implements GameRepository {
       if (linkedCharacter.count !== 1) {
         throw new Error('O personagem selecionado já foi associado a outra aventura.');
       }
+      await transaction.characterWallet.create({
+        data: {
+          campaignId: campaign.id,
+          combatantId: character.id,
+          balance: 0,
+        },
+      });
+      await transaction.characterWallet.create({
+        data: {
+          campaignId: campaign.id,
+          combatantId: character.id,
+          balance: 0,
+        },
+      });
       await transaction.adventureSession.create({
         data: {
           id: input.sessionId,
@@ -2634,6 +2882,8 @@ function mapAdventureRecord(
         id: item.id,
         name: item.name,
         quantity: item.quantity,
+        state: item.state,
+        catalogItemId: item.catalogItemId ?? undefined,
       })),
       combatantInventories: Object.fromEntries(
         record.campaign.combatants.map((combatant) => [
@@ -2642,6 +2892,8 @@ function mapAdventureRecord(
             id: item.id,
             name: item.name,
             quantity: item.quantity,
+            state: item.state,
+            catalogItemId: item.catalogItemId ?? undefined,
           })),
         ]),
       ),
@@ -2665,6 +2917,26 @@ function mapAdventureRecord(
       })),
       rules,
       storageMode,
+      campaignItems: record.campaign.items.map((item) => ({
+        id: item.id,
+        name: item.name,
+        description: item.description,
+        category: item.category,
+        weight: item.weight,
+        availableQuantity: item.availableQuantity,
+        properties: item.properties,
+        isActive: item.isActive,
+      })),
+      currencyName: record.campaign.currencyName,
+      wallets: Object.fromEntries(record.campaign.wallets.map((wallet) => [
+        wallet.combatantId,
+        {
+          combatantId: wallet.combatantId,
+          balance: wallet.balance,
+          currencyName: record.campaign.currencyName,
+          movements: wallet.movements,
+        },
+      ])),
     },
   };
 }
