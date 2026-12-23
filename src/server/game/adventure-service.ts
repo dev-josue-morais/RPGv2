@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type {
   AdventureMechanicDisplay,
   AdventureState,
+  CombatHistoryEntry,
   AttackDisplay,
   CheckDisplay,
   InventoryDisplay,
@@ -212,6 +213,12 @@ export class AdventureService {
     action: string,
     ownerId: string,
     activeCombatantId: string,
+    requestId?: string,
+    combatRequest?: {
+      requestId: string;
+      expectedVersion: number;
+      entry: CombatHistoryEntry;
+    },
   ): Promise<AdventureState> {
     const playerAction = requiredInputText(action, 'A ação', 1, 2000);
     const adventure = await this.repository.getAdventure(sessionId, ownerId);
@@ -306,6 +313,9 @@ export class AdventureService {
         combatantUpdates,
         newCombatant,
         roll,
+        requestId: requestId,
+        combatExpectedVersion: combatRequest?.expectedVersion,
+        combatEntry: combatRequest?.entry,
       });
 
     return result.state;

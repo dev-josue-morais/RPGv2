@@ -15,6 +15,19 @@ export class CombatService {
 
   constructor(private readonly repository: GameRepository) {}
 
+  reserveTurn(
+    sessionId: string,
+    ownerId: string,
+    combatantId: string,
+    requestId: string,
+  ): Promise<CombatState> {
+    return this.repository.reserveCombatTurn(sessionId, ownerId, combatantId, requestId);
+  }
+
+  releaseTurn(sessionId: string, ownerId: string, requestId: string): Promise<void> {
+    return this.repository.releaseCombatTurn(sessionId, ownerId, requestId);
+  }
+
   async getCombat(sessionId: string, ownerId: string): Promise<CombatState | undefined> {
     return this.repository.getCombat(sessionId, ownerId);
   }
@@ -135,12 +148,16 @@ export class CombatService {
     combatantId: string,
     action: string,
     hpUpdates: Record<string, number> = {},
+    requestId?: string,
   ): Promise<CombatState> {
     return this.withMutationLock(sessionId, async () => {
       const combat = await this.assertCanAct(sessionId, ownerId, combatantId);
+      if (requestId && combat.history.some((entry) => entry.id === requestId)) {
+        return combat;
+      }
       const combatant = combat.combatants.find((item) => item.id === combatantId)!;
       const entry: CombatHistoryEntry = {
-        id: randomUUID(),
+        id: requestId ?? randomUUID(),
         round: combat.round,
         combatantId,
         combatantName: combatant.name,
@@ -153,17 +170,21 @@ export class CombatService {
         combatants: combat.combatants.map((item) => {
           const hp = hpUpdates[item.id];
           if (typeof hp !== 'number') return { ...item };
+          if (!Number.isInteger(hp)) {
+            throw new RangeError('O HP informado deve ser um número inteiro.');
+          }
+          const normalizedHp = Math.max(0, Math.min(item.maxHp, hp));
           return {
             ...item,
-            currentHp: hp,
-            status: hp <= 0 ? 'DEAD' : item.status,
+            currentHp: normalizedHp,
+            status: normalizedHp <= 0 ? 'DEAD' : 'ACTIVE',
           };
         }),
         history: [...combat.history, entry],
         updatedAt: entry.createdAt,
         version: combat.version + 1,
       };
-      return this.repository.saveCombat(next, ownerId);
+      return this.repository.saveCombat(next, ownerId, combat.version);
     });
   }
 
@@ -205,7 +226,7 @@ export class CombatService {
       next.activeCombatantId = next.initiativeOrder[foundIndex];
       next.updatedAt = new Date().toISOString();
       next.version += 1;
-      return this.repository.saveCombat(next, ownerId);
+      return this.repository.saveCombat(next, ownerId, combat.version);
     });
   }
 
@@ -226,8 +247,7 @@ export class CombatService {
         endedAt: now,
         version: combat.version + 1,
       };
-      await this.repository.saveCombat(next, ownerId);
-      await this.repository.deleteCombat(sessionId, ownerId);
+      await this.repository.saveCombat(next, ownerId, combat.version);
       return next;
     });
   }

@@ -102,6 +102,7 @@ export default function AdventureGame({
         );
         const snapshotBody = await readResponse<{ adventure: AdventureState }>(snapshotResponse);
         applySnapshot(snapshotBody.adventure);
+        await loadCombat();
 
         const response = await apiFetch(
           `/api/campaigns/${encodeURIComponent(campaignId)}/events`,
@@ -192,6 +193,7 @@ export default function AdventureGame({
         );
         const body = await readResponse<{ adventure: AdventureState }>(response);
         applySnapshot(body.adventure);
+        void loadCombat();
         void loadCampaignMembers();
         setRealtimeStatus('connected');
       } catch {
@@ -223,17 +225,44 @@ export default function AdventureGame({
     setSending(true);
     setError(undefined);
     try {
-      const response = await apiFetch(
-        `/api/adventures/${encodeURIComponent(adventure.session.id)}/actions`,
-        {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ action: playerAction, combatantId: selectedCharacterId }),
-        },
-      );
-      const body = await readResponse<{ adventure: AdventureState }>(response);
-      setAdventure(body.adventure);
-      onUpdate(body.adventure);
+      const requestId = globalThis.crypto.randomUUID();
+      const activeCombatant = combat?.combatants.find((item) => item.id === selectedCharacterId);
+      if (
+        combat?.status === 'ACTIVE' &&
+        activeCombatant &&
+        (activeCombatant.kind === 'NPC' || activeCombatant.kind === 'MONSTER')
+      ) {
+        const response = await apiFetch(
+          `/api/adventures/${encodeURIComponent(adventure.session.id)}/combat/actions`,
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              action: playerAction,
+              combatantId: selectedCharacterId,
+              requestId,
+            }),
+          },
+        );
+        const body = await readResponse<{ combat: CombatState }>(response);
+        setCombat(body.combat);
+      } else {
+        const response = await apiFetch(
+          `/api/adventures/${encodeURIComponent(adventure.session.id)}/actions`,
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              action: playerAction,
+              combatantId: selectedCharacterId,
+              requestId,
+            }),
+          },
+        );
+        const body = await readResponse<{ adventure: AdventureState }>(response);
+        setAdventure(body.adventure);
+        onUpdate(body.adventure);
+      }
       setAction('');
     } catch (sendError) {
       setError(sendError instanceof Error ? sendError.message : 'Não foi possível enviar a ação.');
@@ -533,7 +562,13 @@ export default function AdventureGame({
     adventure.character;
   const activeInventory = adventure.combatantInventories[selectedCharacterId] ?? adventure.inventory;
   const selectableCharacters = combat?.status === 'ACTIVE'
-    ? adventure.combatants.filter((character) => character.id === combat.activeCombatantId)
+    ? adventure.combatants.filter((character) => {
+        if (character.id !== combat.activeCombatantId) return false;
+        if (character.kind === 'PLAYER') {
+          return isLeader || controlledCharacters.some(({ character: controlled }) => controlled.id === character.id);
+        }
+        return isLeader;
+      })
     : controlledCharacters.map(({ character }) => character);
 
   useEffect(() => {

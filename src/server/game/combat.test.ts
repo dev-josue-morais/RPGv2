@@ -99,3 +99,59 @@ test('records combat actions and rejects actions outside the active turn', async
     (error: unknown) => error instanceof Error && 'statusCode' in error && error.statusCode === 409,
   );
 });
+
+test('deduplicates repeated combat requests and serializes concurrent reservations', async () => {
+  const repository = await createCombatFixture();
+  const service = new CombatService(repository);
+  await service.startCombat('combat-session', 'leader-user');
+
+  const first = await service.reserveTurn(
+    'combat-session',
+    'leader-user',
+    'combat-hero',
+    'request-1',
+  );
+  assert.equal(first.reservedRequestId, 'request-1');
+  await assert.rejects(
+    service.reserveTurn(
+      'combat-session',
+      'leader-user',
+      'combat-hero',
+      'request-2',
+    ),
+    (error: unknown) => error instanceof Error && 'statusCode' in error && error.statusCode === 409,
+  );
+  await service.releaseTurn('combat-session', 'leader-user', 'request-1');
+
+  const recorded = await service.recordAction(
+    'combat-session',
+    'leader-user',
+    'combat-hero',
+    'Ato administrativo.',
+    {},
+    'request-repeat',
+  );
+  const repeated = await service.recordAction(
+    'combat-session',
+    'leader-user',
+    'combat-hero',
+    'Ato administrativo.',
+    {},
+    'request-repeat',
+  );
+  assert.equal(recorded.history.length, repeated.history.length);
+});
+
+test('preserves an ended combat and allows a new combat to start', async () => {
+  const repository = await createCombatFixture();
+  const service = new CombatService(repository);
+  await service.startCombat('combat-session', 'leader-user');
+  const ended = await service.endCombat('combat-session', 'leader-user');
+  assert.equal(ended.status, 'ENDED');
+  const preserved = await repository.getCombat('combat-session', 'leader-user');
+  assert.equal(preserved?.status, 'ENDED');
+
+  const restarted = await service.startCombat('combat-session', 'leader-user');
+  assert.equal(restarted.status, 'ACTIVE');
+  assert.notEqual(restarted.id, ended.id);
+});

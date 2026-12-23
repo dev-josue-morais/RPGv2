@@ -143,4 +143,9 @@ export interface CombatState {
   updatedAt: string;
   endedAt?: string;
   version: number;
+  reservedByUserId?: string;
+  reservedCombatantId?: string;
+  reservedRequestId?: string;
+  reservedVersion?: number;
+  reservedAt?: string;
 }

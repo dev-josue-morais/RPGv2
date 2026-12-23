@@ -1,6 +1,7 @@
 import express from 'express';
 import type { HealthResponse } from '../shared/health.js';
 import type { CharacterDraft } from '../shared/game/characters.js';
+import type { CombatState, CombatHistoryEntry } from '../shared/game/adventure.js';
 import { healthRoute } from '../shared/health.js';
 import { randomUUID } from 'node:crypto';
 import {
@@ -360,6 +361,48 @@ export function createApp(
     response.json({ combat });
   });
 
+  app.post('/api/adventures/:sessionId/combat/actions', async (request, response) => {
+    if (
+      !isRecord(request.body) ||
+      typeof request.body.action !== 'string' ||
+      typeof request.body.combatantId !== 'string' ||
+      typeof request.body.requestId !== 'string' ||
+      request.body.action.trim().length < 1 ||
+      request.body.action.trim().length > 2000
+    ) {
+      response.status(400).json({ error: 'Informe a ação administrativa e o combatente.' });
+      return;
+    }
+    const ownerId = authenticatedUserId(response);
+    const participant = await repository.getCampaignParticipant(
+      (await adventures.getAdventure(request.params.sessionId, ownerId)).campaign.id,
+      ownerId,
+    );
+    if (!participant || participant.status !== 'ACTIVE' || participant.role !== 'LEADER') {
+      throw new CampaignAccessError('Somente o líder pode executar ações administrativas de NPCs e monstros.', 403);
+    }
+    const before = await combats.getCombat(request.params.sessionId, ownerId);
+    const combatant = before?.combatants.find((item) => item.id === request.body.combatantId);
+    if (!combatant || (combatant.kind !== 'NPC' && combatant.kind !== 'MONSTER')) {
+      throw new CampaignAccessError('Selecione um NPC ou monstro ativo no combate.', 400);
+    }
+    const combat = await combats.recordAction(
+      request.params.sessionId,
+      ownerId,
+      request.body.combatantId,
+      request.body.action,
+      {},
+      request.body.requestId,
+    );
+    realtime.publish(
+      combat.campaignId,
+      'COMBAT_ACTION',
+      { combat },
+      combat.adventureId,
+    );
+    response.json({ combat });
+  });
+
   app.post('/api/adventures/:sessionId/actions', async (request, response) => {
     if (
       !isRecord(request.body) ||
@@ -373,6 +416,24 @@ export function createApp(
     }
 
     const ownerId = authenticatedUserId(response);
+    const requestId =
+      typeof request.body.requestId === 'string' &&
+      /^.{16,128}$/.test(request.body.requestId)
+        ? request.body.requestId.trim()
+        : randomUUID();
+    const adventureState = await adventures.getAdventure(
+      request.params.sessionId,
+      ownerId,
+    );
+    const existing = await repository.getActionRequest(
+      request.params.sessionId,
+      adventureState.campaign.id,
+      requestId,
+    );
+    if (existing) {
+      response.json({ adventure: existing });
+      return;
+    }
     await adventures.assertCanControlCharacter(
       request.params.sessionId,
       ownerId,
@@ -385,43 +446,71 @@ export function createApp(
       request.params.sessionId,
       ownerId,
     );
+    let reservedCombat: CombatState | undefined;
+    let combatEntry: CombatHistoryEntry | undefined;
     if (activeCombat?.status === 'ACTIVE') {
-      await combats.assertCanAct(
+      reservedCombat = await combats.assertCanAct(
         request.params.sessionId,
         ownerId,
         request.body.combatantId,
       );
-    }
-    const state = await adventures.takeAction(
-      request.params.sessionId,
-      request.body.action,
-      ownerId,
-      request.body.combatantId,
-    );
-    if (activeCombat?.status === 'ACTIVE') {
-      const combat = await combats.recordAction(
+      reservedCombat = await combats.reserveTurn(
         request.params.sessionId,
         ownerId,
         request.body.combatantId,
+        requestId,
+      );
+      combatEntry = {
+        id: randomUUID(),
+        round: reservedCombat.round,
+        combatantId: request.body.combatantId,
+        combatantName:
+          reservedCombat.combatants.find((item) => item.id === request.body.combatantId)?.name ??
+          'Combatente',
+        actorUserId: ownerId,
+        action: request.body.action.trim(),
+        createdAt: new Date().toISOString(),
+      };
+    }
+    try {
+      const state = await adventures.takeAction(
+        request.params.sessionId,
         request.body.action,
-        Object.fromEntries(
-          state.combatants.map((combatant) => [combatant.id, combatant.currentHp]),
-        ),
+        ownerId,
+        request.body.combatantId,
+        requestId,
+        reservedCombat && combatEntry
+          ? {
+              requestId,
+              expectedVersion: reservedCombat.reservedVersion ?? reservedCombat.version,
+              entry: combatEntry,
+            }
+          : undefined,
       );
+      if (reservedCombat) {
+        const combat = await combats.getCombat(request.params.sessionId, ownerId);
+        if (combat) {
+          realtime.publish(
+            combat.campaignId,
+            'COMBAT_ACTION',
+            { combat, adventure: state },
+            combat.adventureId,
+          );
+        }
+      }
       realtime.publish(
-        combat.campaignId,
-        'COMBAT_ACTION',
-        { combat, adventure: state },
-        combat.adventureId,
+        state.campaign.id,
+        'ADVENTURE_ACTION',
+        { adventure: state },
+        state.session.id,
       );
+      response.json({ adventure: state });
+    } catch (actionError) {
+      if (reservedCombat) {
+        await combats.releaseTurn(request.params.sessionId, ownerId, requestId);
+      }
+      throw actionError;
     }
-    realtime.publish(
-      state.campaign.id,
-      'ADVENTURE_ACTION',
-      { adventure: state },
-      state.session.id,
-    );
-    response.json({ adventure: state });
   });
 
   app.post('/api/adventures/:sessionId/end', async (request, response) => {

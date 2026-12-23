@@ -6,10 +6,11 @@ import {
 } from '../../shared/game/characters.js';
 import type {
   AdventureEvent,
+  CombatState,
+  CombatHistoryEntry,
   AdventureListItem,
   AdventureMechanicDisplay,
   AdventureState,
-  CombatState,
   InventoryItem,
 } from '../../shared/game/adventure.js';
 import {
@@ -78,6 +79,9 @@ export interface AppendAdventureTurnInput {
   combatantUpdates: Array<{ id: string; currentHp: number }>;
   newCombatant?: AdventureCombatantInput;
   roll?: AdventureRollInput;
+  requestId?: string;
+  combatExpectedVersion?: number;
+  combatEntry?: CombatHistoryEntry;
 }
 
 export type CampaignRole = 'LEADER' | 'PLAYER';
@@ -250,8 +254,16 @@ export interface GameRepository {
   appendAdventureTurn(input: AppendAdventureTurnInput): Promise<AdventureRepositoryResult>;
   endAdventure(sessionId: string, ownerId: string): Promise<void>;
   getCombat(sessionId: string, ownerId: string): Promise<CombatState | undefined>;
-  saveCombat(combat: CombatState, ownerId: string): Promise<CombatState>;
+  saveCombat(combat: CombatState, ownerId: string, expectedVersion?: number): Promise<CombatState>;
   deleteCombat(sessionId: string, ownerId: string): Promise<void>;
+  reserveCombatTurn(
+    sessionId: string,
+    ownerId: string,
+    combatantId: string,
+    requestId: string,
+  ): Promise<CombatState>;
+  releaseCombatTurn(sessionId: string, ownerId: string, requestId: string): Promise<void>;
+  getActionRequest(adventureId: string, campaignId: string, requestId: string): Promise<AdventureState | undefined>;
   consumeAiQuota(ownerId: string, dailyLimit: number): Promise<boolean>;
   getCampaignParticipant(campaignId: string, userId: string): Promise<CampaignParticipantView | undefined>;
   listCampaignParticipants(campaignId: string): Promise<CampaignParticipantView[]>;
@@ -307,6 +319,7 @@ export class MemoryGameRepository implements GameRepository {
   private readonly campaignCharacterAssignments = new Map<string, Map<string, string>>();
   private readonly campaignRosterLocks = new Map<string, string>();
   private readonly combats = new Map<string, CombatState>();
+  private readonly actionRequests = new Map<string, AdventureState>();
   private readonly campaignInvites = new Map<string, {
     view: CampaignInviteView;
     tokenHash: string;
@@ -451,6 +464,10 @@ export class MemoryGameRepository implements GameRepository {
   async appendAdventureTurn(
     input: AppendAdventureTurnInput,
   ): Promise<AdventureRepositoryResult> {
+    if (input.requestId) {
+      const existing = await this.getActionRequest(input.sessionId, '', input.requestId);
+      if (existing) return { state: existing, rules: this.adventures.get(input.sessionId)?.rules ?? defaultRules };
+    }
     const result = this.adventures.get(input.sessionId);
     if (
       !result ||
@@ -500,6 +517,39 @@ export class MemoryGameRepository implements GameRepository {
       );
     }
 
+    if (input.requestId && input.combatExpectedVersion !== undefined && input.combatEntry) {
+      const combat = this.combats.get(input.sessionId);
+      if (
+        !combat ||
+        combat.status !== 'ACTIVE' ||
+        combat.version !== input.combatExpectedVersion ||
+        combat.reservedRequestId !== input.requestId ||
+        combat.reservedByUserId !== input.ownerId ||
+        combat.reservedCombatantId !== input.activeCombatantId
+      ) {
+        throw new CampaignAccessError('O turno mudou enquanto a ação era processada.', 409);
+      }
+      const updatedCombat = structuredClone(combat);
+      for (const update of input.combatantUpdates) {
+        const combatant = updatedCombat.combatants.find((item) => item.id === update.id);
+        if (combatant) {
+          const hp = Math.max(0, Math.min(combatant.maxHp, update.currentHp));
+          combatant.currentHp = hp;
+          combatant.status = hp <= 0 ? 'DEAD' : 'ACTIVE';
+        }
+      }
+      updatedCombat.history.push(input.combatEntry);
+      updatedCombat.version += 1;
+      updatedCombat.updatedAt = input.combatEntry.createdAt;
+      updatedCombat.reservedByUserId = undefined;
+      updatedCombat.reservedCombatantId = undefined;
+      updatedCombat.reservedRequestId = undefined;
+      updatedCombat.reservedVersion = undefined;
+      updatedCombat.reservedAt = undefined;
+      this.combats.set(input.sessionId, structuredClone(updatedCombat));
+      next.state.combat = structuredClone(updatedCombat);
+    }
+
     const now = new Date().toISOString();
     next.state.inventory = structuredClone(input.inventory);
     next.state.combatantInventories[input.activeCombatantId] = structuredClone(input.inventory);
@@ -512,6 +562,9 @@ export class MemoryGameRepository implements GameRepository {
     next.state.session.currentScene = input.narration;
     next.state.session.updatedAt = now;
     this.adventures.set(input.sessionId, structuredClone(next));
+    if (input.requestId) {
+      this.actionRequests.set(`${input.sessionId}:${input.requestId}`, structuredClone(next.state));
+    }
     return structuredClone(next);
   }
 
@@ -531,6 +584,16 @@ export class MemoryGameRepository implements GameRepository {
     this.adventures.set(sessionId, structuredClone(result));
   }
 
+  async getActionRequest(
+    adventureId: string,
+    campaignId: string,
+    requestId: string,
+  ): Promise<AdventureState | undefined> {
+    void campaignId;
+    const state = this.actionRequests.get(`${adventureId}:${requestId}`);
+    return state ? structuredClone(state) : undefined;
+  }
+
   async getCombat(sessionId: string, ownerId: string): Promise<CombatState | undefined> {
     const adventure = this.adventures.get(sessionId);
     if (!adventure) return undefined;
@@ -541,13 +604,17 @@ export class MemoryGameRepository implements GameRepository {
     return combat ? structuredClone(combat) : undefined;
   }
 
-  async saveCombat(combat: CombatState, ownerId: string): Promise<CombatState> {
+  async saveCombat(combat: CombatState, ownerId: string, expectedVersion?: number): Promise<CombatState> {
     const adventure = this.adventures.get(combat.adventureId);
     if (!adventure) throw new CampaignAccessError('A aventura não foi encontrada.', 404);
     const participant = this.campaignParticipants
       .get(adventure.state.campaign.id)?.get(ownerId);
     if (!participant || participant.status !== 'ACTIVE') {
       throw new CampaignAccessError('Você não participa desta campanha.', 404);
+    }
+    const existing = this.combats.get(combat.adventureId);
+    if (expectedVersion !== undefined && existing && existing.version !== expectedVersion) {
+      throw new CampaignAccessError('O combate mudou durante a operação.', 409);
     }
     this.combats.set(combat.adventureId, structuredClone(combat));
     adventure.state.combat = structuredClone(combat);
@@ -557,16 +624,44 @@ export class MemoryGameRepository implements GameRepository {
   }
 
   async deleteCombat(sessionId: string, ownerId: string): Promise<void> {
-    const adventure = this.adventures.get(sessionId);
-    if (!adventure) throw new CampaignAccessError('A aventura não foi encontrada.', 404);
-    const participant = this.campaignParticipants
-      .get(adventure.state.campaign.id)?.get(ownerId);
-    if (!participant || participant.status !== 'ACTIVE') {
-      throw new CampaignAccessError('Você não participa desta campanha.', 404);
+    void sessionId;
+    void ownerId;
+  }
+
+  async reserveCombatTurn(
+    sessionId: string,
+    ownerId: string,
+    combatantId: string,
+    requestId: string,
+  ): Promise<CombatState> {
+    const combat = this.combats.get(sessionId);
+    if (!combat || combat.status !== 'ACTIVE') {
+      throw new CampaignAccessError('Não existe um combate ativo.', 409);
     }
-    this.combats.delete(sessionId);
-    delete adventure.state.combat;
-    this.adventures.set(sessionId, structuredClone(adventure));
+    if (combat.reservedRequestId) {
+      throw new CampaignAccessError('Este turno já está reservado por outra ação.', 409);
+    }
+    const updated = structuredClone(combat);
+    updated.reservedByUserId = ownerId;
+    updated.reservedCombatantId = combatantId;
+    updated.reservedRequestId = requestId;
+    updated.reservedVersion = updated.version;
+    updated.reservedAt = new Date().toISOString();
+    this.combats.set(sessionId, updated);
+    return structuredClone(updated);
+  }
+
+  async releaseCombatTurn(sessionId: string, ownerId: string, requestId: string): Promise<void> {
+    void ownerId;
+    const combat = this.combats.get(sessionId);
+    if (!combat || combat.reservedRequestId !== requestId) return;
+    const updated = structuredClone(combat);
+    updated.reservedByUserId = undefined;
+    updated.reservedCombatantId = undefined;
+    updated.reservedRequestId = undefined;
+    updated.reservedVersion = undefined;
+    updated.reservedAt = undefined;
+    this.combats.set(sessionId, updated);
   }
 
   async consumeAiQuota(ownerId: string, dailyLimit: number): Promise<boolean> {
@@ -910,14 +1005,21 @@ export class PrismaGameRepository implements GameRepository {
       select: { id: true },
     });
     if (!membership) return undefined;
-    const combat = await this.prisma.adventureCombat.findUnique({
-      where: { sessionId },
+    let combat = await this.prisma.adventureCombat.findFirst({
+      where: { sessionId, status: 'ACTIVE' },
+      orderBy: { startedAt: 'desc' },
     });
+    if (!combat) {
+      combat = await this.prisma.adventureCombat.findFirst({
+        where: { sessionId },
+        orderBy: { startedAt: 'desc' },
+      });
+    }
     if (!combat) return undefined;
     return readJsonRecord(combat.state) as unknown as CombatState;
   }
 
-  async saveCombat(combat: CombatState, ownerId: string): Promise<CombatState> {
+  async saveCombat(combat: CombatState, ownerId: string, expectedVersion?: number): Promise<CombatState> {
     const membership = await this.prisma.campaignParticipant.findFirst({
       where: {
         userId: ownerId,
@@ -929,51 +1031,189 @@ export class PrismaGameRepository implements GameRepository {
     if (!membership) {
       throw new CampaignAccessError('Você não participa desta campanha.', 404);
     }
-    const savedCombat = await this.prisma.adventureCombat.upsert({
-      where: { sessionId: combat.adventureId },
-      create: {
-        id: combat.id,
-        sessionId: combat.adventureId,
-        campaignId: combat.campaignId,
-        status: combat.status,
-        round: combat.round,
-        activeCombatantId: combat.activeCombatantId,
-        initiativeOrder: jsonInput(combat.initiativeOrder),
-        state: jsonInput(combat),
-        endedAt: combat.endedAt ? new Date(combat.endedAt) : null,
-      },
-      update: {
-        status: combat.status,
-        round: combat.round,
-        activeCombatantId: combat.activeCombatantId,
-        initiativeOrder: jsonInput(combat.initiativeOrder),
-        state: jsonInput(combat),
-        endedAt: combat.endedAt ? new Date(combat.endedAt) : null,
-      },
-    });
-    if (combat.history.length > 0) {
-      await this.prisma.adventureCombatAction.createMany({
-        data: combat.history.map((entry) => ({
-          id: entry.id,
-          combatId: savedCombat.id,
-          combatantId: entry.combatantId,
-          actorUserId: entry.actorUserId,
-          round: entry.round,
-          kind: 'ACTION',
-          action: entry.action,
-          createdAt: new Date(entry.createdAt),
-        })),
-        skipDuplicates: true,
+    return this.prisma.$transaction(async (transaction: Prisma.TransactionClient) => {
+      const existing = await transaction.adventureCombat.findFirst({
+        where: { sessionId: combat.adventureId },
+        orderBy: { startedAt: 'desc' },
       });
-    }
-    return structuredClone(combat);
+      let savedCombatId = existing?.id;
+      if (!existing || (combat.status === 'ACTIVE' && existing.status !== 'ACTIVE')) {
+        const created = await transaction.adventureCombat.create({
+          data: {
+            id: combat.id,
+            sessionId: combat.adventureId,
+            campaignId: combat.campaignId,
+            status: combat.status,
+            round: combat.round,
+            activeCombatantId: combat.activeCombatantId,
+            initiativeOrder: jsonInput(combat.initiativeOrder),
+            state: jsonInput(combat),
+            version: combat.version,
+            endedAt: combat.endedAt ? new Date(combat.endedAt) : null,
+          },
+        });
+        savedCombatId = created.id;
+      } else {
+        if (expectedVersion !== undefined && existing.version !== expectedVersion) {
+          throw new CampaignAccessError('O combate mudou durante a operação.', 409);
+        }
+        const updated = await transaction.adventureCombat.updateMany({
+          where: {
+            id: existing.id,
+            version: expectedVersion ?? existing.version,
+            status: combat.status === 'ENDED' ? 'ACTIVE' : existing.status,
+          },
+          data: {
+            status: combat.status,
+            round: combat.round,
+            activeCombatantId: combat.activeCombatantId,
+            initiativeOrder: jsonInput(combat.initiativeOrder),
+            state: jsonInput(combat),
+            version: combat.version,
+            endedAt: combat.endedAt ? new Date(combat.endedAt) : null,
+            reservedByUserId: combat.reservedByUserId ?? null,
+            reservedCombatantId: combat.reservedCombatantId ?? null,
+            reservedRequestId: combat.reservedRequestId ?? null,
+            reservedVersion: combat.reservedVersion ?? null,
+            reservedAt: combat.reservedAt ? new Date(combat.reservedAt) : null,
+          },
+        });
+        if (updated.count !== 1) {
+          throw new CampaignAccessError('O combate mudou durante a operação.', 409);
+        }
+      }
+      if (combat.history.length > 0 && savedCombatId) {
+        await transaction.adventureCombatAction.createMany({
+          data: combat.history.map((entry) => ({
+            id: entry.id,
+            combatId: savedCombatId!,
+            combatantId: entry.combatantId,
+            actorUserId: entry.actorUserId,
+            round: entry.round,
+            kind: 'ACTION',
+            action: entry.action,
+            createdAt: new Date(entry.createdAt),
+          })),
+          skipDuplicates: true,
+        });
+      }
+      return structuredClone(combat);
+    });
   }
 
   async deleteCombat(sessionId: string, ownerId: string): Promise<void> {
-    const combat = await this.getCombat(sessionId, ownerId);
-    if (!combat) return;
-    await this.prisma.adventureCombat.delete({
-      where: { sessionId },
+    void sessionId;
+    void ownerId;
+  }
+
+  async getActionRequest(
+    adventureId: string,
+    campaignId: string,
+    requestId: string,
+  ): Promise<AdventureState | undefined> {
+    const record = await this.prisma.adventureActionRequest.findUnique({
+      where: {
+        campaignId_requestId: { campaignId, requestId },
+      },
+      select: { result: true, adventureId: true },
+    });
+    if (!record || record.adventureId !== adventureId) return undefined;
+    return readJsonRecord(record.result) as unknown as AdventureState;
+  }
+
+  async reserveCombatTurn(
+    sessionId: string,
+    ownerId: string,
+    combatantId: string,
+    requestId: string,
+  ): Promise<CombatState> {
+    return this.prisma.$transaction(async (transaction: Prisma.TransactionClient) => {
+      const membership = await transaction.campaignParticipant.findFirst({
+        where: {
+          status: 'ACTIVE',
+          userId: ownerId,
+          campaign: { sessions: { some: { id: sessionId } } },
+        },
+        select: { id: true },
+      });
+      if (!membership) throw new CampaignAccessError('Você não participa desta campanha.', 404);
+      const combat = await transaction.adventureCombat.findFirst({
+        where: { sessionId, status: 'ACTIVE' },
+      });
+      if (!combat) throw new CampaignAccessError('Não existe um combate ativo.', 409);
+      const state = readJsonRecord(combat.state) as unknown as CombatState;
+      if (state.reservedRequestId) {
+        throw new CampaignAccessError('Este turno já está reservado por outra ação.', 409);
+      }
+      const now = new Date();
+      const reserved = await transaction.adventureCombat.updateMany({
+        where: {
+          id: combat.id,
+          status: 'ACTIVE',
+          version: combat.version,
+          reservedRequestId: null,
+        },
+        data: {
+          reservedByUserId: ownerId,
+          reservedCombatantId: combatantId,
+          reservedRequestId: requestId,
+          reservedVersion: combat.version,
+          reservedAt: now,
+          state: jsonInput({
+            ...state,
+            reservedByUserId: ownerId,
+            reservedCombatantId: combatantId,
+            reservedRequestId: requestId,
+            reservedVersion: combat.version,
+            reservedAt: now.toISOString(),
+          }),
+        },
+      });
+      if (reserved.count !== 1) {
+        throw new CampaignAccessError('O combate mudou durante a operação.', 409);
+      }
+      return {
+        ...state,
+        reservedByUserId: ownerId,
+        reservedCombatantId: combatantId,
+        reservedRequestId: requestId,
+        reservedVersion: combat.version,
+        reservedAt: now.toISOString(),
+      };
+    });
+  }
+
+  async releaseCombatTurn(sessionId: string, ownerId: string, requestId: string): Promise<void> {
+    await this.prisma.$transaction(async (transaction: Prisma.TransactionClient) => {
+      const rows = await transaction.adventureCombat.findMany({
+        where: {
+          sessionId,
+          status: 'ACTIVE',
+          reservedByUserId: ownerId,
+          reservedRequestId: requestId,
+        },
+      });
+      for (const row of rows) {
+        const state = readJsonRecord(row.state) as unknown as CombatState;
+        await transaction.adventureCombat.update({
+          where: { id: row.id },
+          data: {
+            reservedByUserId: null,
+            reservedCombatantId: null,
+            reservedRequestId: null,
+            reservedVersion: null,
+            reservedAt: null,
+            state: jsonInput({
+              ...state,
+              reservedByUserId: undefined,
+              reservedCombatantId: undefined,
+              reservedRequestId: undefined,
+              reservedVersion: undefined,
+              reservedAt: undefined,
+            }),
+          },
+        });
+      }
     });
   }
 
@@ -1264,6 +1504,23 @@ export class PrismaGameRepository implements GameRepository {
       if (!session || session.status !== 'ACTIVE') {
         throw new Error('A aventura não está disponível para continuar.');
       }
+      if (input.requestId) {
+        const existingRequest = await transaction.adventureActionRequest.findUnique({
+          where: {
+            campaignId_requestId: {
+              campaignId: session.campaignId,
+              requestId: input.requestId,
+            },
+          },
+          select: { result: true },
+        });
+        if (existingRequest) {
+          return {
+            state: readJsonRecord(existingRequest.result) as unknown as AdventureState,
+            rules: input.rules,
+          };
+        }
+      }
       const membership = await transaction.campaignParticipant.findUnique({
         where: {
           campaignId_userId: {
@@ -1303,13 +1560,94 @@ export class PrismaGameRepository implements GameRepository {
       }
 
       for (const update of input.combatantUpdates) {
+        const combatantRecord = await transaction.combatant.findFirst({
+          where: { id: update.id, campaignId: session.campaignId },
+          select: { maxHp: true },
+        });
+        if (!combatantRecord) {
+          throw new Error('O combatente a ser atualizado não pertence a esta aventura.');
+        }
+        const clampedHp = Math.max(0, Math.min(combatantRecord.maxHp, update.currentHp));
         const result = await transaction.combatant.updateMany({
           where: { id: update.id, campaignId: session.campaignId },
-          data: { currentHp: update.currentHp },
+          data: {
+            currentHp: clampedHp,
+          },
         });
         if (result.count !== 1) {
           throw new Error('O combatente a ser atualizado não pertence a esta aventura.');
         }
+      }
+
+      if (input.requestId && input.combatExpectedVersion !== undefined && input.combatEntry) {
+        const combatRow = await transaction.adventureCombat.findFirst({
+          where: {
+            sessionId: input.sessionId,
+            campaignId: session.campaignId,
+            status: 'ACTIVE',
+            version: input.combatExpectedVersion,
+            reservedByUserId: input.ownerId,
+            reservedCombatantId: input.activeCombatantId,
+            reservedRequestId: input.requestId,
+            reservedVersion: input.combatExpectedVersion,
+          },
+        });
+        if (!combatRow) {
+          throw new CampaignAccessError('O turno mudou enquanto a ação era processada.', 409);
+        }
+        const combatState = readJsonRecord(combatRow.state) as unknown as CombatState;
+        const nextCombat: CombatState = {
+          ...combatState,
+          combatants: combatState.combatants.map((item) => {
+            const update = input.combatantUpdates.find((candidate) => candidate.id === item.id);
+            if (!update) return { ...item };
+            const hp = Math.max(0, Math.min(item.maxHp, update.currentHp));
+            return { ...item, currentHp: hp, status: hp <= 0 ? 'DEAD' : 'ACTIVE' };
+          }),
+          history: [...combatState.history, input.combatEntry],
+          updatedAt: input.combatEntry.createdAt,
+          version: combatState.version + 1,
+          reservedByUserId: undefined,
+          reservedCombatantId: undefined,
+          reservedRequestId: undefined,
+          reservedVersion: undefined,
+          reservedAt: undefined,
+        };
+        const updatedCombat = await transaction.adventureCombat.updateMany({
+          where: {
+            id: combatRow.id,
+            status: 'ACTIVE',
+            version: input.combatExpectedVersion,
+            reservedRequestId: input.requestId,
+          },
+          data: {
+            round: nextCombat.round,
+            activeCombatantId: nextCombat.activeCombatantId,
+            initiativeOrder: jsonInput(nextCombat.initiativeOrder),
+            state: jsonInput(nextCombat),
+            version: nextCombat.version,
+            reservedByUserId: null,
+            reservedCombatantId: null,
+            reservedRequestId: null,
+            reservedVersion: null,
+            reservedAt: null,
+          },
+        });
+        if (updatedCombat.count !== 1) {
+          throw new CampaignAccessError('O turno mudou enquanto a ação era processada.', 409);
+        }
+        await transaction.adventureCombatAction.create({
+          data: {
+            id: input.combatEntry.id,
+            combatId: combatRow.id,
+            combatantId: input.combatEntry.combatantId,
+            actorUserId: input.ownerId,
+            round: input.combatEntry.round,
+            kind: 'ACTION',
+            action: input.combatEntry.action,
+            createdAt: new Date(input.combatEntry.createdAt),
+          },
+        });
       }
 
       if (input.newCombatant) {
@@ -1424,6 +1762,25 @@ export class PrismaGameRepository implements GameRepository {
       if (activeCharacter) {
         result.state.character = activeCharacter;
         result.state.inventory = result.state.combatantInventories[input.activeCombatantId] ?? [];
+      }
+      if (input.requestId) {
+        const combatRow = await transaction.adventureCombat.findFirst({
+          where: { sessionId: input.sessionId },
+          orderBy: { startedAt: 'desc' },
+        });
+        if (combatRow) {
+          result.state.combat = readJsonRecord(combatRow.state) as unknown as CombatState;
+        }
+        await transaction.adventureActionRequest.create({
+          data: {
+            campaignId: session.campaignId,
+            adventureId: input.sessionId,
+            requestId: input.requestId,
+            actorUserId: input.ownerId,
+            kind: input.combatEntry ? 'COMBAT_ACTION' : 'NARRATIVE_ACTION',
+            result: jsonInput(result.state),
+          },
+        });
       }
       return result;
     });
