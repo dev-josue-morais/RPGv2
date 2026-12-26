@@ -73,6 +73,18 @@ test('serves configurable default rules and reports temporary memory storage', a
   });
 });
 
+test('requires a requestId for container refills', async () => {
+  await withServer(async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/api/adventures/session/refill-container`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ combatantId: 'character', itemId: 'container', quantity: 1 }),
+    });
+
+    assert.equal(response.status, 400);
+  });
+});
+
 test('validates creation on the server and persists the resulting character', async () => {
   const repository = new MemoryGameRepository();
 
@@ -245,6 +257,59 @@ test('campaign invites are authenticated and participant administration is leade
       }),
     });
     assert.equal(configureResponse.status, 200);
+
+    const forgedExperience = await fetch(`${baseUrl}/api/adventures/session-api-test/experience`, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer player-token',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        combatantId: leaderCharacter.id,
+        amount: 100000,
+        source: 'COMBAT',
+        sourceId: 'client-forged-combat',
+        operationId: 'player-operation',
+        reason: 'Recompensa arbitrária',
+        requestId: 'player-request',
+      }),
+    });
+    assert.equal(forgedExperience.status, 403);
+
+    const missingRequestId = await fetch(`${baseUrl}/api/adventures/session-api-test/experience`, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer leader-token',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        combatantId: leaderCharacter.id,
+        amount: 100,
+        reason: 'Concessão do mestre',
+        operationId: 'leader-operation-without-request',
+      }),
+    });
+    assert.equal(missingRequestId.status, 400);
+
+    const manualExperience = await fetch(`${baseUrl}/api/adventures/session-api-test/experience`, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer leader-token',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        combatantId: leaderCharacter.id,
+        amount: 100,
+        reason: 'Concessão autorizada',
+        operationId: 'leader-operation',
+        requestId: 'leader-request',
+        source: 'COMBAT',
+        sourceId: 'client-forged-source',
+      }),
+    });
+    const manualExperienceBody = await manualExperience.json();
+    assert.equal(manualExperience.status, 200);
+    assert.equal(manualExperienceBody.adventure.character.experience, 100);
 
     const unauthorizedAction = await fetch(`${baseUrl}/api/adventures/session-api-test/actions`, {
       method: 'POST',

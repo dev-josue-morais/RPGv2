@@ -761,3 +761,48 @@ h1 em {
     }
   }
 }
+.admin-category-list {
+  display: grid;
+  gap: 6px;
+}
+
+.admin-category-list button {
+  border: 1px solid #ddd5c6;
+  border-radius: 6px;
+  background: #fffdf8;
+  color: var(--ink);
+  padding: 9px 10px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.admin-category-list button.is-selected {
+  border-color: #69775a;
+  background: #eef2e8;
+}
+
+.admin-entry-list {
+  display: grid;
+  gap: 8px;
+  max-height: 320px;
+  overflow: auto;
+}
+
+.admin-entry {
+  display: grid;
+  gap: 3px;
+  border: 1px solid #e1dccf;
+  border-radius: 6px;
+  padding: 10px;
+  background: #fffdf8;
+}
+
+.admin-entry small {
+  color: var(--muted);
+}
+
+.admin-entry p {
+  margin: 4px 0;
+  color: var(--muted);
+  font-size: 12px;
+}

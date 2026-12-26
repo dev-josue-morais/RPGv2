@@ -92,6 +92,128 @@ export function createApp(
     response.json({ rules, storageMode: repository.storageMode });
   });
 
+  app.get('/api/admin/status', async (_request, response) => {
+    response.json({
+      isAdministrator: await repository.isGlobalAdministrator(authenticatedUserId(response)),
+    });
+  });
+
+  app.get('/api/admin/catalog', async (request, response) => {
+    const category = typeof request.query.category === 'string' ? request.query.category : undefined;
+    response.json({
+      entries: await repository.listGlobalCatalog(authenticatedUserId(response), category),
+    });
+  });
+
+  app.post('/api/admin/catalog', async (request, response) => {
+    if (!isRecord(request.body) || typeof request.body.category !== 'string' ||
+      typeof request.body.slug !== 'string' || typeof request.body.name !== 'string') {
+      response.status(400).json({ error: 'Informe categoria, identificador e nome.' });
+      return;
+    }
+    const entry = await repository.upsertGlobalCatalogEntry(authenticatedUserId(response), {
+      id: typeof request.body.id === 'string' ? request.body.id : undefined,
+      category: request.body.category,
+      slug: request.body.slug,
+      name: request.body.name,
+      description: typeof request.body.description === 'string' ? request.body.description : '',
+      payload: isRecord(request.body.payload) ? request.body.payload : {},
+      isActive: request.body.isActive !== false,
+      version: typeof request.body.version === 'number' ? request.body.version : 1,
+      weightGrams: request.body.weightGrams === null
+        ? null
+        : typeof request.body.weightGrams === 'number' ? request.body.weightGrams : undefined,
+      basePriceBronze: request.body.basePriceBronze === null
+        ? null
+        : typeof request.body.basePriceBronze === 'string' ? request.body.basePriceBronze : undefined,
+      sellPercent: request.body.sellPercent === null
+        ? null
+        : typeof request.body.sellPercent === 'number' ? request.body.sellPercent : undefined,
+      maxStack: request.body.maxStack === null
+        ? null
+        : typeof request.body.maxStack === 'number' ? request.body.maxStack : undefined,
+      itemType: request.body.itemType === null
+        ? null
+        : typeof request.body.itemType === 'string' ? request.body.itemType : undefined,
+      liquidDensityGramsPerLiter: request.body.liquidDensityGramsPerLiter === null
+        ? null
+        : typeof request.body.liquidDensityGramsPerLiter === 'number'
+          ? request.body.liquidDensityGramsPerLiter
+          : undefined,
+      mechanics: request.body.mechanics,
+    });
+    response.status(201).json({ entry });
+  });
+
+  app.delete('/api/admin/catalog/:entryId', async (request, response) => {
+    await repository.removeGlobalCatalogEntry(authenticatedUserId(response), request.params.entryId);
+    response.json({ removed: true });
+  });
+
+  app.get('/api/admin/economy', async (_request, response) => {
+    const userId = authenticatedUserId(response);
+    if (!await repository.isGlobalAdministrator(userId)) {
+      response.status(403).json({ error: 'Acesso administrativo global exclusivo.' });
+      return;
+    }
+    response.json({ settings: await repository.getGlobalEconomySettings(userId) });
+  });
+
+  app.put('/api/admin/economy', async (request, response) => {
+    if (!isRecord(request.body)) {
+      response.status(400).json({ error: 'Informe as configurações de moedas e carga.' });
+      return;
+    }
+    const settings = await repository.updateEconomySettings(authenticatedUserId(response), request.body);
+    response.json({ settings });
+  });
+
+  app.get('/api/campaigns/:campaignId/progression', async (request, response) => {
+    response.json({
+      rules: await repository.getProgressionRules(
+        request.params.campaignId,
+        authenticatedUserId(response),
+      ),
+    });
+  });
+
+  app.put('/api/campaigns/:campaignId/progression', async (request, response) => {
+    if (!isRecord(request.body)) {
+      response.status(400).json({ error: 'Informe as regras de progressão.' });
+      return;
+    }
+    const rules = await repository.updateProgressionRules(
+      request.params.campaignId,
+      authenticatedUserId(response),
+      request.body,
+    );
+    realtime.publish(request.params.campaignId, 'CAMPAIGN_ROSTER_UPDATED', { progressionRules: rules });
+    response.json({ rules });
+  });
+
+  app.post('/api/adventures/:sessionId/experience', async (request, response) => {
+    if (!isRecord(request.body) || typeof request.body.combatantId !== 'string' ||
+      typeof request.body.amount !== 'number' || typeof request.body.reason !== 'string' ||
+      typeof request.body.operationId !== 'string' || typeof request.body.requestId !== 'string') {
+      response.status(400).json({ error: 'Informe personagem, quantidade, motivo, operação e requestId.' });
+      return;
+    }
+    const ownerId = authenticatedUserId(response);
+    const adventure = await adventures.getAdventure(request.params.sessionId, ownerId);
+    const state = await repository.awardManualExperience(
+      adventure.campaign.id,
+      request.params.sessionId,
+      ownerId,
+      request.body.combatantId,
+      request.body.amount,
+      request.body.reason,
+      request.body.operationId,
+      request.body.requestId,
+    );
+    realtime.publish(adventure.campaign.id, 'ADVENTURE_ACTION', { adventure: state }, adventure.session.id);
+    response.json({ adventure: state });
+  });
+
   app.post('/api/characters', async (request, response) => {
     const draft = readCharacterDraft(request.body);
     if (!draft) {
@@ -224,6 +346,48 @@ export function createApp(
     });
   });
 
+  app.get('/api/campaigns/:campaignId/economy', async (request, response) => {
+    response.json(await repository.getEconomySettings(
+      request.params.campaignId,
+      authenticatedUserId(response),
+    ));
+  });
+
+  app.put('/api/campaigns/:campaignId/economy', async (request, response) => {
+    if (!isRecord(request.body)) {
+      response.status(400).json({ error: 'Informe as regras econômicas da campanha.' });
+      return;
+    }
+    const rules = await repository.updateCampaignEconomyRules(
+      request.params.campaignId,
+      authenticatedUserId(response),
+      request.body,
+    );
+    realtime.publish(request.params.campaignId, 'CAMPAIGN_ROSTER_UPDATED', { economyRules: rules });
+    response.json({ rules });
+  });
+
+  app.get('/api/campaigns/:campaignId/catalog', async (request, response) => {
+    const category = typeof request.query.category === 'string' ? request.query.category : undefined;
+    response.json({
+      entries: await repository.listCopyableGlobalCatalog(
+        request.params.campaignId,
+        authenticatedUserId(response),
+        category,
+      ),
+    });
+  });
+
+  app.post('/api/campaigns/:campaignId/catalog/:entryId/copy', async (request, response) => {
+    const item = await repository.copyGlobalCatalogEntry(
+      request.params.campaignId,
+      authenticatedUserId(response),
+      request.params.entryId,
+    );
+    realtime.publish(request.params.campaignId, 'CAMPAIGN_ROSTER_UPDATED', { item });
+    response.status(201).json({ item });
+  });
+
   app.post('/api/campaigns/:campaignId/items', async (request, response) => {
     if (!isRecord(request.body) || typeof request.body.name !== 'string') {
       response.status(400).json({ error: 'Informe o nome do item.' });
@@ -238,10 +402,18 @@ export function createApp(
         description: typeof request.body.description === 'string' ? request.body.description : '',
         category: typeof request.body.category === 'string' ? request.body.category : 'GERAL',
         weight: typeof request.body.weight === 'number' ? request.body.weight : undefined,
+        weightGrams: typeof request.body.weightGrams === 'number' ? request.body.weightGrams : undefined,
+        basePriceBronze: typeof request.body.basePriceBronze === 'string' ? request.body.basePriceBronze : undefined,
+        maxStack: typeof request.body.maxStack === 'number' ? request.body.maxStack : 99,
+        itemType: typeof request.body.itemType === 'string' ? request.body.itemType : 'GENERAL',
+        liquidDensityGramsPerLiter: typeof request.body.liquidDensityGramsPerLiter === 'number'
+          ? request.body.liquidDensityGramsPerLiter
+          : undefined,
         availableQuantity: typeof request.body.availableQuantity === 'number'
           ? request.body.availableQuantity
           : undefined,
         properties: isRecord(request.body.properties) ? request.body.properties : undefined,
+        mechanics: request.body.mechanics,
         isActive: request.body.isActive !== false,
       },
     );
@@ -261,6 +433,132 @@ export function createApp(
       { itemId: request.params.itemId, removed: true },
     );
     response.json({ removed: true });
+  });
+
+  app.get('/api/campaigns/:campaignId/survival', async (request, response) => {
+    response.json({
+      rules: await repository.getSurvivalRules(
+        request.params.campaignId,
+        authenticatedUserId(response),
+      ),
+    });
+  });
+
+  app.put('/api/campaigns/:campaignId/survival', async (request, response) => {
+    if (!isRecord(request.body)) {
+      response.status(400).json({ error: 'Informe as regras de sobrevivência.' });
+      return;
+    }
+    const rules = await repository.updateSurvivalRules(
+      request.params.campaignId,
+      authenticatedUserId(response),
+      request.body,
+    );
+    realtime.publish(request.params.campaignId, 'CAMPAIGN_ROSTER_UPDATED', { survivalRules: rules });
+    response.json({ rules });
+  });
+
+  app.post('/api/adventures/:sessionId/clock', async (request, response) => {
+    if (!isRecord(request.body) || typeof request.body.combatantId !== 'string' || typeof request.body.durationMinutes !== 'number') {
+      response.status(400).json({ error: 'Informe a ficha e a duração.' });
+      return;
+    }
+    const ownerId = authenticatedUserId(response);
+    const state = await repository.advanceClock(
+      request.params.sessionId,
+      ownerId,
+      request.body.combatantId,
+      request.body.durationMinutes,
+      typeof request.body.requestId === 'string' ? request.body.requestId : undefined,
+    );
+    realtime.publish(state.campaign.id, 'ADVENTURE_ACTION', { adventure: state }, state.session.id);
+    response.json({ adventure: state });
+  });
+
+  app.post('/api/adventures/:sessionId/consume-food', async (request, response) => {
+    if (!isRecord(request.body) || typeof request.body.combatantId !== 'string' || typeof request.body.itemId !== 'string') {
+      response.status(400).json({ error: 'Informe a ficha e o alimento.' });
+      return;
+    }
+    const ownerId = authenticatedUserId(response);
+    const adventure = await adventures.getAdventure(request.params.sessionId, ownerId);
+    const state = await repository.consumeFood(
+      adventure.campaign.id,
+      request.params.sessionId,
+      ownerId,
+      request.body.combatantId,
+      request.body.itemId,
+      typeof request.body.quantity === 'number' ? request.body.quantity : 1,
+      typeof request.body.requestId === 'string' ? request.body.requestId : undefined,
+    );
+    realtime.publish(adventure.campaign.id, 'ADVENTURE_ACTION', { adventure: state }, adventure.session.id);
+    response.json({ adventure: state });
+  });
+
+  app.post('/api/adventures/:sessionId/consume-drink', async (request, response) => {
+    if (!isRecord(request.body) || typeof request.body.combatantId !== 'string' || typeof request.body.itemId !== 'string' || typeof request.body.quantity !== 'number') {
+      response.status(400).json({ error: 'Informe a ficha, o cantil e a quantidade.' });
+      return;
+    }
+    const ownerId = authenticatedUserId(response);
+    const adventure = await adventures.getAdventure(request.params.sessionId, ownerId);
+    const state = await repository.consumeDrink(
+      adventure.campaign.id,
+      request.params.sessionId,
+      ownerId,
+      request.body.combatantId,
+      request.body.itemId,
+      request.body.quantity,
+      typeof request.body.requestId === 'string' ? request.body.requestId : undefined,
+    );
+    realtime.publish(adventure.campaign.id, 'ADVENTURE_ACTION', { adventure: state }, adventure.session.id);
+    response.json({ adventure: state });
+  });
+
+  app.post('/api/adventures/:sessionId/refill-container', async (request, response) => {
+    if (!isRecord(request.body) || typeof request.body.combatantId !== 'string' ||
+      typeof request.body.itemId !== 'string' || typeof request.body.quantity !== 'number' ||
+      !isRequestId(request.body.requestId)) {
+      response.status(400).json({ error: 'Informe a ficha, o recipiente, a quantidade e um requestId válido.' });
+      return;
+    }
+    const ownerId = authenticatedUserId(response);
+    const adventure = await adventures.getAdventure(request.params.sessionId, ownerId);
+    const state = await repository.refillContainer(
+      adventure.campaign.id,
+      request.params.sessionId,
+      ownerId,
+      request.body.combatantId,
+      request.body.itemId,
+      request.body.quantity,
+      typeof request.body.liquidType === 'string' ? request.body.liquidType : 'Água',
+      request.body.requestId,
+      request.body.contaminated === true,
+    );
+    realtime.publish(adventure.campaign.id, 'ADVENTURE_ACTION', { adventure: state }, adventure.session.id);
+    response.json({ adventure: state });
+  });
+
+  app.post('/api/adventures/:sessionId/purchase', async (request, response) => {
+    if (!isRecord(request.body) || typeof request.body.combatantId !== 'string' ||
+      typeof request.body.itemId !== 'string' || typeof request.body.quantity !== 'number' ||
+      !isRequestId(request.body.requestId)) {
+      response.status(400).json({ error: 'Informe a ficha, o item, a quantidade e um requestId válido.' });
+      return;
+    }
+    const ownerId = authenticatedUserId(response);
+    const adventure = await adventures.getAdventure(request.params.sessionId, ownerId);
+    const state = await repository.purchaseItem(
+      adventure.campaign.id,
+      request.params.sessionId,
+      ownerId,
+      request.body.combatantId,
+      request.body.itemId,
+      request.body.quantity,
+      request.body.requestId,
+    );
+    realtime.publish(adventure.campaign.id, 'ADVENTURE_ACTION', { adventure: state }, adventure.session.id);
+    response.json({ adventure: state });
   });
 
   app.post('/api/adventures/:sessionId/inventory', async (request, response) => {
@@ -293,10 +591,12 @@ export function createApp(
     if (
       !isRecord(request.body) ||
       typeof request.body.combatantId !== 'string' ||
-      typeof request.body.amount !== 'number' ||
+      typeof request.body.amountBronze !== 'string' ||
+      typeof request.body.reason !== 'string' ||
+      !isRequestId(request.body.requestId) ||
       (request.body.kind !== 'RECEIVE' && request.body.kind !== 'SPEND')
     ) {
-      response.status(400).json({ error: 'Informe a ficha, o valor e o tipo de movimentação.' });
+      response.status(400).json({ error: 'Informe ficha, valor em bronzes, tipo, motivo e requestId.' });
       return;
     }
     const ownerId = authenticatedUserId(response);
@@ -306,9 +606,10 @@ export function createApp(
       request.params.sessionId,
       ownerId,
       request.body.combatantId,
-      request.body.amount,
+      request.body.amountBronze,
       request.body.kind,
-      typeof request.body.reason === 'string' ? request.body.reason : 'Alteração administrativa',
+      request.body.reason,
+      request.body.requestId,
     );
     realtime.publish(adventure.campaign.id, 'ADVENTURE_ACTION', { adventure: state }, request.params.sessionId);
     response.json({ adventure: state });
@@ -499,21 +800,22 @@ export function createApp(
       request.params.sessionId,
       ownerId,
     );
-    const existing = await repository.getActionRequest(
-      request.params.sessionId,
-      adventureState.campaign.id,
-      requestId,
-    );
-    if (existing) {
-      response.json({ adventure: existing });
-      return;
-    }
     for (const combatantId of combatantIds) {
       await adventures.assertCanControlCharacter(
         request.params.sessionId,
         ownerId,
         combatantId,
       );
+    }
+    const existing = await repository.getActionRequest(
+      request.params.sessionId,
+      adventureState.campaign.id,
+      requestId,
+      ownerId,
+    );
+    if (existing) {
+      response.json({ adventure: existing });
+      return;
     }
     if (!(await consumeAiBudget(ownerId, response, repository, aiRequestTimes))) {
       return;
@@ -568,7 +870,7 @@ export function createApp(
             }
           : undefined,
       );
-      const state = actionResult.state;
+      let state = actionResult.state;
       if (actionResult.combatMode === 'START') {
         const existing = await combats.getCombat(request.params.sessionId, ownerId);
         if (existing?.status !== 'ACTIVE') {
@@ -584,10 +886,26 @@ export function createApp(
         const existing = await combats.getCombat(request.params.sessionId, ownerId);
         if (existing?.status === 'ACTIVE') {
           const combat = await combats.endCombat(request.params.sessionId, ownerId);
+          const updatedAdventure = await adventures.getAdventure(request.params.sessionId, ownerId);
+          if (!updatedAdventure) throw new CampaignAccessError('A aventura não foi encontrada após encerrar o combate.', 404);
+          state = updatedAdventure;
+          const hasEligibleParticipant = combat.combatants.some((combatant) =>
+            combatant.kind === 'PLAYER' &&
+            combat.history.some((entry) => entry.combatantId === combatant.id));
           realtime.publish(
             combat.campaignId,
             'COMBAT_ENDED',
-            { combat, adventure: state },
+            {
+              combat,
+              adventure: state,
+              experienceStatus: !state.progressionRules.enabled
+                ? 'PROGRESSION_DISABLED'
+                : !state.progressionRules.combatExperience
+                  ? 'PENDING_CONFIGURATION'
+                  : hasEligibleParticipant
+                    ? 'AWARDED'
+                    : 'NO_ELIGIBLE_PARTICIPANTS',
+            },
             combat.adventureId,
           );
         }
@@ -646,6 +964,10 @@ export function createApp(
       response.status(error.statusCode).json({ error: error.message });
       return;
     }
+    if (error instanceof RangeError) {
+      response.status(400).json({ error: error.message });
+      return;
+    }
     if (error instanceof AuthServiceUnavailableError) {
       response.status(503).json({ error: error.message });
       return;
@@ -667,6 +989,10 @@ export function createApp(
         response.status(503).json({
           error: 'A criação da aventura demorou demais no banco. Tente novamente; nenhum estado parcial será mantido.',
         });
+        return;
+      }
+      if (error.code === 'P2002') {
+        response.status(409).json({ error: 'A operação conflitou com um registro já existente. Recarregue e tente novamente.' });
         return;
       }
     } else {
@@ -785,11 +1111,21 @@ function readAdventureInput(
   ) {
     return undefined;
   }
-  const characterIds = Array.isArray(value.characterIds)
-    ? Array.from(new Set(value.characterIds.filter(
-        (characterId): characterId is string => typeof characterId === 'string' && characterId.length > 0,
-      )))
-    : [value.characterId];
+  const requestedCharacterIds = value.characterIds;
+  if (
+    requestedCharacterIds !== undefined &&
+    (!Array.isArray(requestedCharacterIds) ||
+      requestedCharacterIds.some((characterId) =>
+        typeof characterId !== 'string' || characterId.trim().length === 0))
+  ) {
+    return undefined;
+  }
+  const characterIds = requestedCharacterIds === undefined
+    ? [value.characterId]
+    : [...requestedCharacterIds];
+  if (new Set(characterIds).size !== characterIds.length) {
+    return undefined;
+  }
   if (!characterIds.includes(value.characterId)) {
     characterIds.unshift(value.characterId);
   }
@@ -859,4 +1195,8 @@ function isIntegerRecord(value: unknown): value is Record<string, number> {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isRequestId(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length >= 8 && value.trim().length <= 128;
 }

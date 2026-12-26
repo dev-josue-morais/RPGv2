@@ -30,6 +30,12 @@ export interface CombatantSheet {
   currentHp: number;
   maxHp: number;
   defense: number;
+  hunger?: number;
+  thirst?: number;
+  experience?: number;
+  attributePoints?: number;
+  skillPoints?: number;
+  advantagePoints?: number;
 }
 
 export function validateCharacterDraft(

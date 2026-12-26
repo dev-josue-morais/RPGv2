@@ -153,6 +153,11 @@ test('creates a solo campaign with multiple player characters', async () => {
 
   assert.equal(result.state.combatants.length, 2);
   assert.equal(result.state.character.id, 'campaign-hero');
+  assert.deepEqual(Object.keys(result.state.wallets).sort(), [
+    'campaign-hero',
+    'campaign-hero-2',
+  ]);
+  assert.deepEqual(await repository.listAvailableCharacters('leader-user'), []);
 });
 
 test('rejects expired invitation tokens', async () => {

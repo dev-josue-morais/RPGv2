@@ -9,11 +9,12 @@ import type {
   InventoryItem,
   CampaignItem,
 } from '../../shared/game/adventure.js';
+import type { CampaignCreatureLibraryEntry } from '../../shared/game/creatures.js';
 import type { CombatantSheet } from '../../shared/game/characters.js';
 import type { GameRules } from '../../shared/game/rules.js';
+import { defaultProgressionRules } from '../../shared/game/progression.js';
 import {
   beginCombatTurn,
-  createNonPlayerCombatant,
   isInWeaponRange,
   resolveCheck,
   resolveTurnAttack,
@@ -23,12 +24,15 @@ import {
   type AiProvider,
 } from './ai-provider.js';
 import type {
+  AdventureInventoryChange,
   AdventureCombatantInput,
   AdventureRepositoryResult,
   AdventureRollInput,
   GameRepository,
   StoryEventInput,
 } from './repository.js';
+import { CreatureValidationError, validateCreatureProposal } from './creature-validation.js';
+import { ItemMechanicsValidationError } from './item-validation.js';
 
 const recentMessageLimit = 12;
 const eventContextLimit = 20;
@@ -89,19 +93,6 @@ interface AttackIntent {
 
 type MechanicIntent = CheckIntent | AttackIntent;
 
-interface CombatantProposal {
-  name: string;
-  kind: 'NPC' | 'MONSTER';
-  description: string;
-  personality: string;
-  objective: string;
-  level: number;
-  attributes: Record<string, number>;
-  skills: Record<string, number>;
-  armorBonus: number;
-  shieldBonus: number;
-}
-
 interface InventoryChange {
   operation: 'ADD' | 'REMOVE';
   name: string;
@@ -119,10 +110,11 @@ interface AdventurePlan {
   narration: string;
   summary: string;
   events: StoryEventInput[];
-  combatant?: CombatantProposal;
+  combatant?: unknown;
   mechanic?: MechanicIntent;
   inventoryChanges: InventoryChange[];
   combatMode?: 'START' | 'END';
+  durationMinutes?: number;
 }
 
 interface NarrationPlan {
@@ -161,6 +153,27 @@ export class AdventureService {
     return adventure.state;
   }
 
+  listCampaignCreatures(
+    campaignId: string,
+    ownerId: string,
+  ): Promise<CampaignCreatureLibraryEntry[]> {
+    return this.repository.listCampaignCreatures(campaignId, ownerId);
+  }
+
+  async instantiateCampaignCreature(
+    sessionId: string,
+    ownerId: string,
+    creatureId: string,
+    requestId: string,
+  ): Promise<AdventureState> {
+    return (await this.repository.instantiateCampaignCreature(
+      sessionId,
+      ownerId,
+      creatureId,
+      requestId,
+    )).state;
+  }
+
   async createAdventure(input: {
     campaignName: string;
     characterId: string;
@@ -171,11 +184,29 @@ export class AdventureService {
     const campaignName = requiredInputText(input.campaignName, 'O nome da aventura', 2, 60);
     const theme = requiredInputText(input.theme, 'O tema', 3, 1000);
     const availableCharacters = await this.repository.listAvailableCharacters(ownerId);
-    const characters = input.characterIds
-      .map((characterId) => availableCharacters.find((item) => item.id === characterId))
-      .filter((character): character is NonNullable<typeof character> => Boolean(character));
-    const character = characters.find((item) => item.id === input.characterId) ?? characters[0];
-    if (!character || characters.length === 0) {
+    const characterIds = input.characterIds.length > 0
+      ? input.characterIds
+      : [input.characterId];
+    if (
+      new Set(characterIds).size !== characterIds.length ||
+      !characterIds.includes(input.characterId)
+    ) {
+      throw new AdventureRequestError('A lista de personagens selecionados é inválida.', 400);
+    }
+    const characters = characterIds.map((characterId) =>
+      availableCharacters.find((item) => item.id === characterId),
+    );
+    if (characters.some((character) => !character)) {
+      throw new AdventureRequestError(
+        'Um dos personagens selecionados não está disponível para iniciar a aventura.',
+        400,
+      );
+    }
+    const selectedCharacters = characters.filter(
+      (character): character is CombatantSheet => character !== undefined,
+    );
+    const character = selectedCharacters.find((item) => item.id === input.characterId);
+    if (!character) {
       throw new AdventureRequestError(
         'Escolha um personagem disponível antes de iniciar a aventura.',
         400,
@@ -183,6 +214,9 @@ export class AdventureService {
     }
 
     const rules = await this.repository.getDefaultRules();
+    const campaignId = randomUUID();
+    const sessionId = randomUUID();
+    const openingRequestId = `opening:${sessionId}`;
     const prompt = buildOpeningPrompt(campaignName, theme, character, rules);
     const { plan, combatant } = await completeValidated(
       this.ai,
@@ -191,18 +225,24 @@ export class AdventureService {
         const plan = parseAdventurePlan(response, false);
         return {
           plan,
-          combatant: makeCombatant(plan.combatant, rules),
+          combatant: makeCombatant(
+            plan.combatant,
+            rules,
+            defaultProgressionRules,
+            [],
+            openingRequestId,
+          ),
         };
       },
     );
     const result = await this.repository.createAdventure({
       ownerId,
-      campaignId: randomUUID(),
-      sessionId: randomUUID(),
+      campaignId,
+      sessionId,
       campaignName,
       theme,
       characterId: character.id,
-      characterIds: characters.map((item) => item.id),
+      characterIds: selectedCharacters.map((item) => item.id),
       mode: input.mode,
       rules,
       playerMessage: `Tema escolhido: ${theme}`,
@@ -236,6 +276,7 @@ export class AdventureService {
     },
   ): Promise<{ state: AdventureState; combatMode?: 'START' | 'END' }> {
     const playerAction = requiredInputText(action, 'A ação', 1, 2000);
+    const operationRequestId = requestId ?? randomUUID();
     const adventure = await this.repository.getAdventure(sessionId, ownerId);
     if (!adventure) {
       throw new AdventureRequestError('A aventura solicitada não foi encontrada.', 404);
@@ -257,13 +298,19 @@ export class AdventureService {
     adventure.state.character = activeCharacter;
     adventure.state.inventory = adventure.state.combatantInventories[activeCombatantId] ?? [];
 
-    const { plan, newCombatant, nextInventory } = await completeValidated(
+    const { plan, newCombatant, inventoryChanges } = await completeValidated(
       this.ai,
       buildActionPrompt(adventure, playerAction, participantCombatantIds),
       (response) => {
         const plan = parseAdventurePlan(response, true);
-        const newCombatant = makeCombatant(plan.combatant, adventure.rules);
-        const nextInventory = applyInventoryChanges(
+        const newCombatant = makeCombatant(
+          plan.combatant,
+          adventure.rules,
+          adventure.state.progressionRules,
+          adventure.state.campaignItems,
+          operationRequestId,
+        );
+        const inventoryResult = applyInventoryChanges(
           adventure.state.inventory,
           plan.inventoryChanges,
           adventure.state.campaignItems,
@@ -271,7 +318,11 @@ export class AdventureService {
         if (plan.mechanic) {
           validateMechanic(adventure, plan.mechanic);
         }
-        return { plan, newCombatant, nextInventory };
+        return {
+          plan,
+          newCombatant,
+          inventoryChanges: inventoryResult.changes,
+        };
       },
     );
     const mechanicalResults: AdventureMechanicDisplay[] = [];
@@ -325,13 +376,14 @@ export class AdventureService {
         summary,
         events,
         mechanics: mechanicalResults,
-        inventory: nextInventory,
+        inventoryChanges,
         combatantUpdates,
         newCombatant,
         roll,
-        requestId: requestId,
+        requestId: operationRequestId,
         combatExpectedVersion: combatRequest?.expectedVersion,
         combatEntry: combatRequest?.entry,
+        durationMinutes: plan.durationMinutes,
       });
 
     return { state: result.state, combatMode: plan.combatMode };
@@ -409,6 +461,10 @@ function buildOpeningPrompt(
           'Do not request a roll before the player takes an action.',
           'Do not invent dice results or modify the player character.',
           'If creating a combatant, use only attribute and skill codes and ranges supplied in rules.',
+          'Creature details are campaign-scoped. Reference only active item IDs in campaignItems; never create catalog items.',
+          'Any omitted creature property is stored as PENDING. Never replace unknown mechanical data with zero or a guessed value.',
+          'Use only supported natural attack dice expressions. Weapon attacks must reference configured campaign catalog weapons.',
+          'Creature XP and loot are configuration only; never grant rewards directly.',
           'Set only the requested JSON fields.',
         ],
       }),
@@ -451,6 +507,11 @@ function buildActionPrompt(
       title: event.title,
       description: event.description,
       data: event.data,
+    })),
+    creatureContexts: adventure.creatureContexts.map((creature) => ({
+      name: creature.name,
+      context: creature.aiContext,
+      memories: creature.memories,
     })),
     rules: describeRules(rules),
     playerAction,
@@ -497,6 +558,8 @@ function buildActionPrompt(
       'Never provide a die result, total, success, failure, damage, HP change, or direct stat edit.',
       'Do not use inventoryChanges for anything except a plausible item gained or consumed in the fiction.',
       'Do not create a combatant unless the story needs a named NPC or creature.',
+      'Creature masterPrivate information is never public narration; aiContext is the only private text available to future AI prompts.',
+      'Do not grant creature XP or loot to characters.',
       'Set combatMode to START only when the scene enters a clear combat encounter.',
       'Set combatMode to END only when the combat encounter has ended.',
     ],
@@ -548,10 +611,18 @@ function parseAdventurePlan(content: string, allowMechanics: boolean): Adventure
   const value = parseJsonObject(content);
   const narration = requiredText(value.narration, 'narration', 5000);
   const summary = requiredText(value.summary, 'summary', 3000);
+  const durationMinutes =
+    value.durationMinutes === undefined
+      ? undefined
+      : typeof value.durationMinutes === 'number' && Number.isInteger(value.durationMinutes)
+        ? value.durationMinutes
+        : (() => {
+            throw new InvalidAiResponseError('The AI returned an invalid action duration.');
+          })();
   const events = parseEvents(value.events);
   const combatant = value.combatant === undefined || value.combatant === null
     ? undefined
-    : parseCombatant(value.combatant);
+    : value.combatant;
   const mechanic = value.mechanic === undefined || value.mechanic === null
     ? undefined
     : parseMechanic(value.mechanic);
@@ -569,7 +640,7 @@ function parseAdventurePlan(content: string, allowMechanics: boolean): Adventure
     throw new InvalidAiResponseError('Opening response included unsupported mechanics.');
   }
 
-  return { narration, summary, events, combatant, mechanic, inventoryChanges, combatMode };
+  return { narration, summary, events, combatant, mechanic, inventoryChanges, combatMode, durationMinutes };
 }
 
 function parseNarrationPlan(content: string): NarrationPlan {
@@ -741,41 +812,54 @@ function executeAttack(
 }
 
 function makeCombatant(
-  proposal: CombatantProposal | undefined,
+  proposal: unknown,
   rules: GameRules,
+  progressionRules: AdventureState['progressionRules'],
+  campaignItems: CampaignItem[],
+  requestId: string,
 ): AdventureCombatantInput | undefined {
-  if (!proposal) {
+  if (proposal === undefined) {
     return undefined;
   }
 
+  let validated: ReturnType<typeof validateCreatureProposal>;
   try {
-    const sheet = createNonPlayerCombatant(rules, {
-      id: randomUUID(),
-      name: proposal.name,
-      kind: proposal.kind,
-      level: proposal.level,
-      attributes: proposal.attributes,
-      skills: proposal.skills,
-      armorBonus: proposal.armorBonus,
-      shieldBonus: proposal.shieldBonus,
-    });
-    return {
-      sheet,
-      description: proposal.description,
-      personality: proposal.personality,
-      objective: proposal.objective,
-    };
-  } catch {
-    throw new InvalidAiResponseError('The AI proposed an invalid NPC or monster sheet.');
+    validated = validateCreatureProposal(
+      proposal,
+      rules,
+      progressionRules,
+      campaignItems,
+      randomUUID(),
+    );
+  } catch (error) {
+    if (error instanceof CreatureValidationError || error instanceof ItemMechanicsValidationError) {
+      throw new InvalidAiResponseError(error.message);
+    }
+    throw error;
   }
+  return {
+    sheet: validated.sheet,
+    description: validated.snapshot.identity.description,
+    personality: validated.snapshot.behavior.kind === 'NPC'
+      ? validated.snapshot.behavior.personality
+      : '',
+    objective: validated.snapshot.behavior.kind === 'NPC' &&
+      validated.snapshot.behavior.objectives.status === 'CONFIGURED'
+      ? validated.snapshot.behavior.objectives.value.join('; ')
+      : '',
+    requestId,
+    snapshot: validated.snapshot,
+  };
 }
 
 function applyInventoryChanges(
   current: InventoryItem[],
   changes: InventoryChange[],
   catalog: CampaignItem[],
-): InventoryItem[] {
+): { inventory: InventoryItem[]; changes: AdventureInventoryChange[] } {
   const next = structuredClone(current);
+  const resolvedChanges: AdventureInventoryChange[] = [];
+  const requestedAdds = new Map<string, number>();
 
   for (const change of changes) {
     const index = next.findIndex(
@@ -793,8 +877,15 @@ function applyInventoryChanges(
       ) {
         throw new InvalidAiResponseError('The AI proposed an unavailable quantity of a campaign item.');
       }
+      if (change.quantity > catalogItem.maxStack) {
+        throw new InvalidAiResponseError('The AI proposed exceeding the item quantity limit.');
+      }
+      requestedAdds.set(
+        catalogItem.id,
+        (requestedAdds.get(catalogItem.id) ?? 0) + change.quantity,
+      );
       if (index >= 0) {
-        if (next[index].quantity + change.quantity > 99) {
+        if (next[index].quantity + change.quantity > catalogItem.maxStack) {
           throw new InvalidAiResponseError('The AI proposed exceeding the item quantity limit.');
         }
         next[index].quantity += change.quantity;
@@ -809,23 +900,46 @@ function applyInventoryChanges(
           description: catalogItem.description,
           category: catalogItem.category,
           weight: catalogItem.weight,
+          weightGrams: catalogItem.weightGrams,
+          liquidDensityGramsPerLiter: catalogItem.liquidDensityGramsPerLiter,
           state: 'NORMAL',
           catalogItemId: catalogItem.id,
         });
       }
+      resolvedChanges.push({
+        operation: 'ADD',
+        catalogItemId: catalogItem.id,
+        quantity: change.quantity,
+      });
       continue;
     }
 
     if (index < 0 || next[index].quantity < change.quantity) {
       throw new InvalidAiResponseError('The AI proposed removing an item the character does not have.');
     }
+    resolvedChanges.push({
+      operation: 'REMOVE',
+      catalogItemId: next[index].catalogItemId ?? null,
+      inventoryItemId: next[index].id,
+      quantity: change.quantity,
+    });
     next[index].quantity -= change.quantity;
     if (next[index].quantity === 0) {
       next.splice(index, 1);
     }
   }
 
-  return next;
+  for (const [catalogItemId, quantity] of requestedAdds) {
+    const catalogItem = catalog.find((item) => item.id === catalogItemId);
+    if (
+      catalogItem?.availableQuantity !== undefined &&
+      quantity > catalogItem.availableQuantity
+    ) {
+      throw new InvalidAiResponseError('The AI proposed an unavailable quantity of a campaign item.');
+    }
+  }
+
+  return { inventory: next, changes: resolvedChanges };
 }
 
 function describeCombatant(combatant: CombatantSheet, rules: GameRules) {
@@ -923,11 +1037,33 @@ function describeCombatantContract() {
       'armorBonus',
       'shieldBonus',
     ],
+    optionalFields: [
+      'details.species',
+      'details.size',
+      'details.classification',
+      'details.mechanics',
+      'details.behavior',
+      'details.evolution',
+      'details.rewards',
+      'details.information',
+    ],
     statsMustUseCodesAndRangesFrom: 'rules',
     valueBounds: {
-      level: { integer: true, minimum: 1, maximum: 100 },
+      level: { integer: true, minimum: 1, maximum: 30 },
       armorBonus: { integer: true, minimum: 0, maximum: 3 },
       shieldBonus: { integer: true, minimum: 0, maximum: 1 },
+    },
+    propertyStatus: ['PENDING', 'NOT_APPLICABLE', 'CONFIGURED'],
+    creatureDetails: {
+      classification: ['IMPORTANT_NPC', 'SECONDARY_NPC', 'COMMON_MONSTER', 'SPECIAL_MONSTER', 'BOSS'],
+      evolution: { enabled: 'boolean; mandatory for IMPORTANT_NPC and COMMON_MONSTER classifications' },
+      attacks: [
+        { kind: 'WEAPON', campaignItemId: 'active configured weapon item ID' },
+        { kind: 'NATURAL', name: 'text', damageExpression: 'safe NdM expression', damageType: 'text', range: ['ENGAGED', 'NEAR', 'FAR'] },
+      ],
+      equipment: [{ campaignItemId: 'active campaign item ID', slot: 'configured allowed equipment slot' }],
+      inventoryAndLoot: 'must reference active campaign item IDs',
+      privateInformation: ['public', 'masterPrivate', 'aiContext'],
     },
   };
 }
@@ -965,25 +1101,6 @@ function parseMechanic(value: unknown): MechanicIntent {
   }
 
   throw new InvalidAiResponseError('The AI returned an unsupported mechanic.');
-}
-
-function parseCombatant(value: unknown): CombatantProposal {
-  if (!isRecord(value) || (value.kind !== 'NPC' && value.kind !== 'MONSTER')) {
-    throw new InvalidAiResponseError('The AI returned an invalid NPC or monster.');
-  }
-
-  return {
-    name: requiredText(value.name, 'combatant.name', 60),
-    kind: value.kind,
-    description: requiredText(value.description, 'combatant.description', 1000),
-    personality: requiredText(value.personality, 'combatant.personality', 500),
-    objective: requiredText(value.objective, 'combatant.objective', 500),
-    level: requiredInteger(value.level, 'combatant.level', 1, 100),
-    attributes: integerRecord(value.attributes, 'combatant.attributes'),
-    skills: integerRecord(value.skills, 'combatant.skills'),
-    armorBonus: requiredInteger(value.armorBonus, 'combatant.armorBonus', 0, 3),
-    shieldBonus: requiredInteger(value.shieldBonus, 'combatant.shieldBonus', 0, 1),
-  };
 }
 
 function parseEvents(value: unknown): StoryEventInput[] {
@@ -1038,18 +1155,6 @@ function parseSimpleData(value: unknown): Record<string, unknown> {
     throw new InvalidAiResponseError('The AI returned oversized event data.');
   }
   return value;
-}
-
-function integerRecord(value: unknown, field: string): Record<string, number> {
-  if (!isRecord(value) || Object.keys(value).length > 50) {
-    throw new InvalidAiResponseError(`The AI returned invalid ${field}.`);
-  }
-  return Object.fromEntries(
-    Object.entries(value).map(([key, item]) => [
-      key,
-      requiredInteger(item, `${field}.${key}`, 0, 100),
-    ]),
-  );
 }
 
 function parseJsonObject(content: string): Record<string, unknown> {

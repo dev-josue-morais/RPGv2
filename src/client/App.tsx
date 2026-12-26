@@ -6,8 +6,9 @@ import type { AdventureState } from '../shared/game/adventure';
 import AuthGate from './AuthGate';
 import type { AuthUser } from './auth-client';
 import { apiFetch } from './auth-client';
+import AdminPanel from './AdminPanel';
 
-type AppScreen = 'home' | 'character' | 'lobby' | 'game';
+type AppScreen = 'home' | 'character' | 'lobby' | 'game' | 'admin';
 
 function BrandMark() {
   return (
@@ -60,6 +61,17 @@ function AuthenticatedApp({
   const [activeAdventure, setActiveAdventure] = useState<AdventureState>();
   const [inviteNotice, setInviteNotice] = useState<string>();
   const [returnToGameAfterCharacter, setReturnToGameAfterCharacter] = useState(false);
+  const [isAdministrator, setIsAdministrator] = useState(false);
+
+  useEffect(() => {
+    void apiFetch('/api/admin/status')
+      .then(async (response) => {
+        if (!response.ok) return;
+        const body = await response.json() as { isAdministrator?: boolean };
+        setIsAdministrator(body.isAdministrator === true);
+      })
+      .catch(() => setIsAdministrator(false));
+  }, []);
 
   useEffect(() => {
     const hash = window.location.hash;
@@ -100,6 +112,17 @@ function AuthenticatedApp({
       active = false;
     };
   }, []);
+
+  if (screen === 'admin') {
+    return isAdministrator
+      ? <AdminPanel onBack={() => setScreen('home')} onSignOut={onSignOut} />
+      : (
+          <main className="app-shell">
+            <p>Acesso administrativo exclusivo.</p>
+            <button type="button" onClick={() => setScreen('home')}>Voltar</button>
+          </main>
+        );
+  }
 
   if (screen === 'character') {
     return (
@@ -231,6 +254,17 @@ function AuthenticatedApp({
                 Criar personagem
                 <span className="soon-label">COMEÇAR</span>
               </button>
+              {isAdministrator && (
+                <button
+                  className="secondary-action"
+                  type="button"
+                  onClick={() => setScreen('admin')}
+                >
+                  <span className="secondary-icon" aria-hidden="true">⚙</span>
+                  Administração do Mestre
+                  <span className="soon-label">GLOBAL</span>
+                </button>
+              )}
             </div>
           </div>
 

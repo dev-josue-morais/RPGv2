@@ -147,11 +147,19 @@ test('deduplicates repeated combat requests and serializes concurrent reservatio
 test('preserves an ended combat and allows a new combat to start', async () => {
   const repository = await createCombatFixture();
   const service = new CombatService(repository);
-  await service.startCombat('combat-session', 'leader-user');
+  const active = await service.startCombat('combat-session', 'leader-user');
   const ended = await service.endCombat('combat-session', 'leader-user');
   assert.equal(ended.status, 'ENDED');
   const preserved = await repository.getCombat('combat-session', 'leader-user');
   assert.equal(preserved?.status, 'ENDED');
+  await assert.rejects(
+    repository.saveCombat(
+      { ...active, version: active.version + 1, status: 'ACTIVE' },
+      'leader-user',
+      active.version,
+    ),
+    (error: unknown) => error instanceof Error && 'statusCode' in error && error.statusCode === 409,
+  );
 
   const restarted = await service.startCombat('combat-session', 'leader-user');
   assert.equal(restarted.status, 'ACTIVE');

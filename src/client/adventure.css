@@ -35,6 +35,92 @@
   letter-spacing: 0.15em;
 }
 
+.survival-indicators {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin: 6px 0 14px;
+}
+
+.survival-indicator {
+  display: grid;
+  justify-items: center;
+  gap: 3px;
+  text-align: center;
+}
+
+.survival-pie {
+  width: 72px;
+  height: 72px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  position: relative;
+  box-shadow: inset 0 0 0 1px rgb(66 58 44 / 8%);
+}
+
+.survival-pie::before {
+  content: '';
+  position: absolute;
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  background: #fffdf8;
+}
+
+.survival-pie span {
+  position: relative;
+  z-index: 1;
+  font-family: Georgia, 'Times New Roman', serif;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.survival-indicator strong {
+  font-size: 11px;
+}
+
+.survival-indicator small {
+  color: var(--muted);
+  font-size: 9px;
+}
+
+.survival-indicators-small .survival-pie {
+  width: 58px;
+  height: 58px;
+}
+
+.survival-indicators-small .survival-pie::before {
+  width: 42px;
+  height: 42px;
+}
+
+.progression-summary {
+  display: grid;
+  gap: 4px;
+  margin: 8px 0;
+  padding: 10px;
+  border: 1px solid #e1dccf;
+  border-radius: 6px;
+  background: #fffdf8;
+  font-size: 11px;
+}
+
+.progression-summary strong {
+  color: var(--ink);
+  font-size: 14px;
+}
+
+.progression-summary small {
+  color: var(--muted);
+}
+
+.adventure-clock {
+  color: var(--muted);
+  font-size: 10px;
+  text-align: center;
+}
+
 .adventure-brand {
   color: var(--ink);
 }

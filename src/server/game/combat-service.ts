@@ -238,17 +238,13 @@ export class CombatService {
       if (!participant || participant.status !== 'ACTIVE' || participant.role !== 'LEADER') {
         throw new CampaignAccessError('Somente o líder pode encerrar o combate.', 403);
       }
-      const now = new Date().toISOString();
-      const next: CombatState = {
-        ...combat,
-        status: 'ENDED',
-        activeCombatantId: undefined,
-        updatedAt: now,
-        endedAt: now,
-        version: combat.version + 1,
-      };
-      await this.repository.saveCombat(next, ownerId, combat.version);
-      return next;
+      if (combat.status === 'ENDED') return combat;
+      return this.repository.finishCombat(
+        sessionId,
+        ownerId,
+        combat.version,
+        new Date().toISOString(),
+      );
     });
   }
 

@@ -5,6 +5,7 @@ import type {
   CombatState,
 } from '../shared/game/adventure';
 import type { RealtimeEvent } from '../shared/game/realtime';
+import { coinsFromBronze, salePriceInBronze } from '../shared/game/economy';
 import { apiFetch } from './auth-client';
 import './adventure.css';
 
@@ -34,6 +35,51 @@ interface CampaignRosterView {
   finalizedAt?: string;
   participants: CampaignParticipantView[];
   characters: CampaignCharacterView[];
+}
+
+interface GlobalCatalogCopyEntry {
+  id: string;
+  category: string;
+  name: string;
+  description: string;
+  version: number;
+  weightGrams?: number;
+  basePriceBronze?: string;
+  maxStack?: number;
+  itemType?: string;
+}
+
+function survivalState(value: number, rules: AdventureState['survivalRules']) {
+  if (value <= rules.criticalThreshold) return { label: 'Crítico', color: '#b94a48' };
+  if (value <= rules.attentionThreshold) return { label: 'Necessidade elevada', color: '#d18a34' };
+  if (value <= 80) return { label: 'Atenção', color: '#c9a33a' };
+  return { label: 'Saudável', color: '#5f8157' };
+}
+
+function formatBronzeDisplay(amount: string): string {
+  const coins = coinsFromBronze(BigInt(amount));
+  return `${coins.diamond} diam. · ${coins.gold} ouro · ${coins.silver} prata · ${coins.bronze} bronze`;
+}
+
+function SurvivalPie({ label, value, rules }: {
+  label: string;
+  value: number;
+  rules: AdventureState['survivalRules'];
+}) {
+  const percent = Math.max(0, Math.min(100, Math.round(value)));
+  const state = survivalState(percent, rules);
+  return (
+    <div className="survival-indicator" role="img" aria-label={`${label}: ${percent}%, ${state.label}`}>
+      <div
+        className="survival-pie"
+        style={{ background: `conic-gradient(${state.color} ${percent}%, #e6e0d3 ${percent}% 100%)` }}
+      >
+        <span>{percent}%</span>
+      </div>
+      <strong>{label}</strong>
+      <small>{state.label}</small>
+    </div>
+  );
 }
 
 interface AdventureGameProps {
@@ -79,6 +125,36 @@ export default function AdventureGame({
   const [combatLoading, setCombatLoading] = useState(false);
   const [newItemName, setNewItemName] = useState('');
   const [newItemDescription, setNewItemDescription] = useState('');
+  const [newItemWeightGrams, setNewItemWeightGrams] = useState('');
+  const [newItemPriceBronze, setNewItemPriceBronze] = useState('');
+  const [newItemStock, setNewItemStock] = useState('');
+  const [newItemMaxStack, setNewItemMaxStack] = useState('99');
+  const [copyableCatalog, setCopyableCatalog] = useState<GlobalCatalogCopyEntry[]>([]);
+  const [purchaseQuantities, setPurchaseQuantities] = useState<Record<string, string>>({});
+  const [campaignSalePercent, setCampaignSalePercent] = useState(
+    initialAdventure.economyRules.salePercent?.toString() ?? '',
+  );
+  const [campaignCarryDraft, setCampaignCarryDraft] = useState({
+    attributeCode: initialAdventure.economyRules.carryCapacityRules?.attributeCode ?? '',
+    baseCapacityGrams: initialAdventure.economyRules.carryCapacityRules?.baseCapacityGrams.toString() ?? '',
+    gramsPerAttributePoint: initialAdventure.economyRules.carryCapacityRules?.gramsPerAttributePoint.toString() ?? '',
+    comfortablePercent: initialAdventure.economyRules.carryCapacityRules?.comfortablePercent.toString() ?? '',
+    elevatedPercent: initialAdventure.economyRules.carryCapacityRules?.elevatedPercent.toString() ?? '',
+    overloadedPercent: initialAdventure.economyRules.carryCapacityRules?.overloadedPercent.toString() ?? '',
+    allowOverload: initialAdventure.economyRules.carryCapacityRules?.allowOverload ?? false,
+    maxLoadPercent: initialAdventure.economyRules.carryCapacityRules?.maxLoadPercent.toString() ?? '100',
+  });
+  const [manualWalletAmountBronze, setManualWalletAmountBronze] = useState('');
+  const [manualWalletReason, setManualWalletReason] = useState('');
+  const [manualWalletKind, setManualWalletKind] = useState<'RECEIVE' | 'SPEND'>('RECEIVE');
+  const [pendingManualWalletOperation, setPendingManualWalletOperation] = useState<{
+    requestId: string;
+    combatantId: string;
+    amountBronze: string;
+    reason: string;
+    kind: 'RECEIVE' | 'SPEND';
+  }>();
+  const [savingWallet, setSavingWallet] = useState(false);
   const historyEnd = useRef<HTMLDivElement>(null);
   const realtimeSequence = useRef(0);
   const realtimeSeen = useRef(new Set<string>());
@@ -172,6 +248,7 @@ export default function AdventureGame({
         event.type === 'CAMPAIGN_ROSTER_UPDATED'
       ) {
         void loadCampaignMembers();
+        if (event.type === 'CAMPAIGN_ROSTER_UPDATED') void reconnectSnapshot();
       }
       if (
         event.type === 'COMBAT_STARTED' ||
@@ -303,13 +380,25 @@ export default function AdventureGame({
         {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ name, description: newItemDescription.trim(), category: 'GERAL' }),
+          body: JSON.stringify({
+            name,
+            description: newItemDescription.trim(),
+            category: 'GERAL',
+            weightGrams: newItemWeightGrams ? Number(newItemWeightGrams) : undefined,
+            basePriceBronze: newItemPriceBronze || undefined,
+            availableQuantity: newItemStock ? Number(newItemStock) : undefined,
+            maxStack: Number(newItemMaxStack),
+            itemType: 'GENERAL',
+          }),
         },
       );
       const body = await readResponse<{ item: { id: string } }>(response);
       if (body.item) {
         setNewItemName('');
         setNewItemDescription('');
+        setNewItemWeightGrams('');
+        setNewItemPriceBronze('');
+        setNewItemStock('');
         const adventureResponse = await apiFetch(
           `/api/adventures/${encodeURIComponent(adventure.session.id)}`,
         );
@@ -319,6 +408,151 @@ export default function AdventureGame({
       }
     } catch (itemError) {
       setMemberError(itemError instanceof Error ? itemError.message : 'Não foi possível cadastrar o item.');
+    }
+  }
+
+  async function loadCopyableCatalog(): Promise<void> {
+    try {
+      const response = await apiFetch(
+        `/api/campaigns/${encodeURIComponent(adventure.campaign.id)}/catalog`,
+      );
+      const body = await readResponse<{ entries: GlobalCatalogCopyEntry[] }>(response);
+      setCopyableCatalog(body.entries);
+    } catch (catalogError) {
+      setMemberError(catalogError instanceof Error ? catalogError.message : 'Não foi possível carregar o catálogo global.');
+    }
+  }
+
+  async function copyCampaignCatalogEntry(entryId: string): Promise<void> {
+    try {
+      const response = await apiFetch(
+        `/api/campaigns/${encodeURIComponent(adventure.campaign.id)}/catalog/${encodeURIComponent(entryId)}/copy`,
+        { method: 'POST' },
+      );
+      await readResponse<{ item: AdventureState['campaignItems'][number] }>(response);
+      await loadCopyableCatalog();
+      const latest = await apiFetch(`/api/adventures/${encodeURIComponent(adventure.session.id)}`);
+      const body = await readResponse<{ adventure: AdventureState }>(latest);
+      setAdventure(body.adventure);
+      onUpdate(body.adventure);
+    } catch (copyError) {
+      setMemberError(copyError instanceof Error ? copyError.message : 'Não foi possível copiar o conteúdo.');
+    }
+  }
+
+  async function purchaseCampaignItem(itemId: string): Promise<void> {
+    const quantity = Number(purchaseQuantities[itemId] ?? '1');
+    if (!Number.isSafeInteger(quantity) || quantity < 1) {
+      setMemberError('Informe uma quantidade inteira positiva.');
+      return;
+    }
+
+    try {
+      const response = await apiFetch(
+        `/api/adventures/${encodeURIComponent(adventure.session.id)}/purchase`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            combatantId: activeCharacter.id,
+            itemId,
+            quantity,
+            requestId: crypto.randomUUID(),
+          }),
+        },
+      );
+      const body = await readResponse<{ adventure: AdventureState }>(response);
+      setAdventure(body.adventure);
+      onUpdate(body.adventure);
+      setMemberError(undefined);
+    } catch (purchaseError) {
+      setMemberError(purchaseError instanceof Error ? purchaseError.message : 'Não foi possível concluir a compra.');
+    }
+  }
+
+  async function saveCampaignEconomy(): Promise<void> {
+    const attributeCode = campaignCarryDraft.attributeCode.trim();
+    try {
+      const response = await apiFetch(
+        `/api/campaigns/${encodeURIComponent(adventure.campaign.id)}/economy`,
+        {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            ...(campaignSalePercent === '' ? {} : { salePercent: Number(campaignSalePercent) }),
+            carryCapacityRules: attributeCode
+              ? {
+                  attributeCode,
+                  baseCapacityGrams: Number(campaignCarryDraft.baseCapacityGrams),
+                  gramsPerAttributePoint: Number(campaignCarryDraft.gramsPerAttributePoint),
+                  comfortablePercent: Number(campaignCarryDraft.comfortablePercent),
+                  elevatedPercent: Number(campaignCarryDraft.elevatedPercent),
+                  overloadedPercent: Number(campaignCarryDraft.overloadedPercent),
+                  allowOverload: campaignCarryDraft.allowOverload,
+                  maxLoadPercent: campaignCarryDraft.allowOverload
+                    ? Number(campaignCarryDraft.maxLoadPercent)
+                    : 100,
+                }
+              : null,
+          }),
+        },
+      );
+      await readResponse<{ rules: AdventureState['economyRules'] }>(response);
+      const latest = await apiFetch(`/api/adventures/${encodeURIComponent(adventure.session.id)}`);
+      const body = await readResponse<{ adventure: AdventureState }>(latest);
+      setAdventure(body.adventure);
+      onUpdate(body.adventure);
+      setMemberError(undefined);
+    } catch (economyError) {
+      setMemberError(economyError instanceof Error ? economyError.message : 'Não foi possível salvar a economia da campanha.');
+    }
+  }
+
+  async function saveManualWalletOperation(event: FormEvent): Promise<void> {
+    event.preventDefault();
+    if (savingWallet) return;
+    const operation = pendingManualWalletOperation ?? {
+      requestId: crypto.randomUUID(),
+      combatantId: activeCharacter.id,
+      amountBronze: manualWalletAmountBronze,
+      reason: manualWalletReason.trim(),
+      kind: manualWalletKind,
+    };
+    if (!/^\d{1,19}$/.test(operation.amountBronze) ||
+      BigInt(operation.amountBronze) <= 0n ||
+      BigInt(operation.amountBronze) > 9_223_372_036_854_775_807n ||
+      operation.reason.length < 2) {
+      setMemberError('Informe bronzes positivos e um motivo válido.');
+      return;
+    }
+    setPendingManualWalletOperation(operation);
+    setSavingWallet(true);
+    try {
+      const response = await apiFetch(
+        `/api/adventures/${encodeURIComponent(adventure.session.id)}/wallet`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            combatantId: operation.combatantId,
+            amountBronze: operation.amountBronze,
+            kind: operation.kind,
+            reason: operation.reason,
+            requestId: operation.requestId,
+          }),
+        },
+      );
+      const body = await readResponse<{ adventure: AdventureState }>(response);
+      setAdventure(body.adventure);
+      onUpdate(body.adventure);
+      setManualWalletAmountBronze('');
+      setManualWalletReason('');
+      setPendingManualWalletOperation(undefined);
+      setMemberError(undefined);
+    } catch (walletError) {
+      setMemberError(walletError instanceof Error ? walletError.message : 'Não foi possível registrar a operação.');
+    } finally {
+      setSavingWallet(false);
     }
   }
 
@@ -561,6 +795,31 @@ export default function AdventureGame({
     adventure.character;
   const activeInventory =
     adventure.combatantInventories[activeCharacter.id] ?? adventure.inventory;
+  const activeCharacterController = roster?.characters.find(
+    ({ character }) => character.id === activeCharacter.id,
+  )?.controller;
+  const canPurchaseForActiveCharacter =
+    isLeader || activeCharacterController?.userId === currentUserId;
+
+  useEffect(() => {
+    if (isLeader) void loadCopyableCatalog();
+  }, [adventure.campaign.id, isLeader]);
+
+  useEffect(() => {
+    const rules = adventure.economyRules;
+    setCampaignSalePercent(rules.salePercent?.toString() ?? '');
+    setCampaignCarryDraft({
+      attributeCode: rules.carryCapacityRules?.attributeCode ?? '',
+      baseCapacityGrams: rules.carryCapacityRules?.baseCapacityGrams.toString() ?? '',
+      gramsPerAttributePoint: rules.carryCapacityRules?.gramsPerAttributePoint.toString() ?? '',
+      comfortablePercent: rules.carryCapacityRules?.comfortablePercent.toString() ?? '',
+      elevatedPercent: rules.carryCapacityRules?.elevatedPercent.toString() ?? '',
+      overloadedPercent: rules.carryCapacityRules?.overloadedPercent.toString() ?? '',
+      allowOverload: rules.carryCapacityRules?.allowOverload ?? false,
+      maxLoadPercent: rules.carryCapacityRules?.maxLoadPercent.toString() ?? '100',
+    });
+  }, [adventure.economyRules]);
+
   const selectableCharacters = combat?.status === 'ACTIVE'
     ? adventure.combatants.filter((character) => {
         if (character.id !== combat.activeCombatantId) return false;
@@ -703,40 +962,217 @@ export default function AdventureGame({
           Esta aventura está em memória temporária. Configure Supabase para preservá-la após reiniciar o servidor.
         </p>
       )}
-      {isLeader && (
-        <section className="campaign-items-panel" aria-label="Itens da campanha">
-          <div>
-            <span className="adventure-kicker">CATÁLOGO DA CAMPANHA</span>
-            <h2>Itens disponíveis</h2>
-          </div>
-          <div className="campaign-item-list">
-            {adventure.campaignItems.map((item) => (
-              <div key={item.id}>
-                <strong>{item.name}</strong>
-                <small>{item.category}{item.description ? ` · ${item.description}` : ''}</small>
+      <section className="campaign-items-panel" aria-label="Itens da campanha">
+        <div>
+          <span className="adventure-kicker">CATÁLOGO DA CAMPANHA</span>
+          <h2>Itens disponíveis</h2>
+        </div>
+        {memberError && <p className="adventure-error" role="alert">{memberError}</p>}
+        <div className="campaign-item-list">
+          {adventure.campaignItems.map((item) => (
+            <div key={item.id}>
+              <strong>{item.name}</strong>
+              <small>
+                {item.category}
+                {item.description ? ` · ${item.description}` : ''}
+                {item.weightGrams === undefined ? ' · peso não configurado' : ` · ${item.weightGrams} g`}
+              </small>
+              <small>
+                {item.basePriceBronze === undefined
+                  ? 'Preço não configurado'
+                  : `${formatBronzeDisplay(item.basePriceBronze)} · ${item.basePriceBronze} bronzes`}
+                {item.availableQuantity === undefined
+                  ? ' · estoque ilimitado'
+                  : ` · estoque ${item.availableQuantity}`}
+              </small>
+              {item.basePriceBronze !== undefined && (
+                <small>
+                  Venda estimada: {formatBronzeDisplay(salePriceInBronze(
+                    BigInt(item.basePriceBronze),
+                    item.sellPercent ?? adventure.economyRules.salePercent ??
+                      adventure.economySettings.defaultSalePercent,
+                  ).toString())}
+                  {' '}({item.sellPercent ?? adventure.economyRules.salePercent ??
+                    adventure.economySettings.defaultSalePercent}%)
+                </small>
+              )}
+              {canPurchaseForActiveCharacter && item.basePriceBronze !== undefined && (
+                <div className="campaign-item-form">
+                  <input
+                    type="number"
+                    min="1"
+                    max={item.maxStack}
+                    value={purchaseQuantities[item.id] ?? '1'}
+                    onChange={(event) => setPurchaseQuantities((current) => ({
+                      ...current,
+                      [item.id]: event.target.value,
+                    }))}
+                    aria-label={`Quantidade de ${item.name}`}
+                  />
+                  <button
+                    type="button"
+                    className="adventure-secondary"
+                    onClick={() => void purchaseCampaignItem(item.id)}
+                  >
+                    Comprar para {activeCharacter.name}
+                  </button>
+                </div>
+              )}
+            </div>
+          ))}
+          {isLeader && (
+            <>
+              <h3>Regras econômicas da campanha</h3>
+              <p>Deixe o percentual em branco para herdar o global. A capacidade não recebe fórmula padrão.</p>
+              <div className="campaign-item-form">
+                <input
+                  type="number"
+                  min="0"
+                  max="100"
+                  step="1"
+                  value={campaignSalePercent}
+                  onChange={(event) => setCampaignSalePercent(event.target.value)}
+                  placeholder={`Venda global: ${adventure.economySettings.defaultSalePercent}%`}
+                  aria-label="Percentual de venda da campanha"
+                />
+                <input
+                  value={campaignCarryDraft.attributeCode}
+                  onChange={(event) => setCampaignCarryDraft((current) => ({
+                    ...current,
+                    attributeCode: event.target.value,
+                  }))}
+                  placeholder="Atributo de capacidade (vazio = herdar global)"
+                  aria-label="Atributo para capacidade de carga"
+                />
+                {([
+                  ['baseCapacityGrams', 'Capacidade-base (g)'],
+                  ['gramsPerAttributePoint', 'Gramas por ponto'],
+                  ['comfortablePercent', 'Confortável (%)'],
+                  ['elevatedPercent', 'Elevada (%)'],
+                  ['overloadedPercent', 'Sobrecarregada (%)'],
+                ] as const).map(([key, label]) => (
+                  <input
+                    key={key}
+                    type="number"
+                    min="0"
+                    step="1"
+                    value={campaignCarryDraft[key]}
+                    onChange={(event) => setCampaignCarryDraft((current) => ({
+                      ...current,
+                      [key]: event.target.value,
+                    }))}
+                    placeholder={label}
+                    aria-label={label}
+                  />
+                ))}
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={campaignCarryDraft.allowOverload}
+                    onChange={(event) => setCampaignCarryDraft((current) => ({
+                      ...current,
+                      allowOverload: event.target.checked,
+                      maxLoadPercent: event.target.checked
+                        ? (current.maxLoadPercent === '100' ? '150' : current.maxLoadPercent)
+                        : '100',
+                    }))}
+                  />
+                  Permitir exceder 100%
+                </label>
+                {campaignCarryDraft.allowOverload && (
+                  <input
+                    type="number"
+                    min="101"
+                    step="1"
+                    value={campaignCarryDraft.maxLoadPercent}
+                    onChange={(event) => setCampaignCarryDraft((current) => ({
+                      ...current,
+                      maxLoadPercent: event.target.value,
+                    }))}
+                    placeholder="Limite absoluto (%)"
+                    aria-label="Limite absoluto de carga"
+                  />
+                )}
+                <button type="button" className="adventure-secondary" onClick={() => void saveCampaignEconomy()}>
+                  Salvar regras econômicas
+                </button>
               </div>
-            ))}
-            {adventure.campaignItems.length === 0 && (
-              <p>Nenhum item cadastrado. Cadastre o cantil ou outro item da campanha.</p>
+            </>
+          )}
+          {adventure.campaignItems.length === 0 && <p>Nenhum item cadastrado nesta campanha.</p>}
+        </div>
+        {isLeader && (
+          <>
+            <h3>Adicionar item à campanha</h3>
+            <div className="campaign-item-form">
+              <input
+                value={newItemName}
+                onChange={(event) => setNewItemName(event.target.value)}
+                placeholder="Nome do item"
+                maxLength={80}
+              />
+              <input
+                value={newItemDescription}
+                onChange={(event) => setNewItemDescription(event.target.value)}
+                placeholder="Descrição"
+                maxLength={5000}
+              />
+              <input
+                type="number"
+                min="0"
+                step="1"
+                value={newItemWeightGrams}
+                onChange={(event) => setNewItemWeightGrams(event.target.value)}
+                placeholder="Peso (g)"
+              />
+              <input
+                inputMode="numeric"
+                pattern="[0-9]*"
+                value={newItemPriceBronze}
+                onChange={(event) => setNewItemPriceBronze(event.target.value)}
+                placeholder="Preço em bronzes"
+              />
+              <input
+                type="number"
+                min="0"
+                step="1"
+                value={newItemStock}
+                onChange={(event) => setNewItemStock(event.target.value)}
+                placeholder="Estoque (vazio = ilimitado)"
+              />
+              <input
+                type="number"
+                min="1"
+                step="1"
+                value={newItemMaxStack}
+                onChange={(event) => setNewItemMaxStack(event.target.value)}
+                placeholder="Limite por pilha"
+              />
+              <button type="button" className="adventure-secondary" onClick={() => void createCampaignItem()}>
+                Cadastrar item
+              </button>
+            </div>
+            {copyableCatalog.length > 0 && (
+              <div className="campaign-item-list">
+                <h3>Copiar do catálogo global</h3>
+                {copyableCatalog.map((entry) => (
+                  <div key={entry.id}>
+                    <strong>{entry.name}</strong>
+                    <small>{entry.category} · v{entry.version ?? 1}</small>
+                    <button
+                      type="button"
+                      className="adventure-secondary"
+                      onClick={() => void copyCampaignCatalogEntry(entry.id)}
+                    >
+                      Copiar para a campanha
+                    </button>
+                  </div>
+                ))}
+              </div>
             )}
-          </div>
-          <div className="campaign-item-form">
-            <input
-              value={newItemName}
-              onChange={(event) => setNewItemName(event.target.value)}
-              placeholder="Nome do item"
-            />
-            <input
-              value={newItemDescription}
-              onChange={(event) => setNewItemDescription(event.target.value)}
-              placeholder="Descrição"
-            />
-            <button type="button" className="adventure-secondary" onClick={() => void createCampaignItem()}>
-              Cadastrar item
-            </button>
-          </div>
-        </section>
-      )}
+          </>
+        )}
+      </section>
       <section className="combat-panel" aria-label="Sistema de combate">
         <div className="combat-panel-heading">
           <div>
@@ -1018,6 +1454,25 @@ export default function AdventureGame({
               </div>
               {panel === 'sheet' ? (
                 <>
+                  <div className="survival-indicators">
+                    <SurvivalPie label="Fome" value={activeCharacter.hunger ?? 100} rules={adventure.survivalRules} />
+                    <SurvivalPie label="Sede" value={activeCharacter.thirst ?? 100} rules={adventure.survivalRules} />
+                  </div>
+                  <p className="adventure-clock">Relógio da aventura: {adventure.clock.gameMinutes} minutos</p>
+                  <div className="progression-summary" role="group" aria-label="Progressão do personagem">
+                    <strong>Nível {activeCharacter.level}</strong>
+                    <span>EXP acumulada: {activeCharacter.experience ?? 0}</span>
+                    <small>
+                      Próximo nível: {
+                        activeCharacter.level >= 30
+                          ? 'nível máximo'
+                          : adventure.progressionRules.experienceThresholds[activeCharacter.level] ?? 'indefinido'
+                      }
+                    </small>
+                    <span>
+                      Pontos: atributos {activeCharacter.attributePoints ?? 0} · perícias {activeCharacter.skillPoints ?? 0}
+                    </span>
+                  </div>
                   <div className="sheet-block">
                     <h3>Atributos</h3>
                     {adventure.rules.attributes.map((attribute) => (
@@ -1037,27 +1492,103 @@ export default function AdventureGame({
                     ))}
                   </div>
                 </>
-              ) : activeInventory.length > 0 ? (
+              ) : (
                 <>
                   <p className="wallet-balance">
-                    <span>{adventure.wallets[activeCharacter.id]?.currencyName ?? adventure.currencyName}</span>
-                    <strong>{adventure.wallets[activeCharacter.id]?.balance ?? 0}</strong>
+                    <span>Carteira em bronzes</span>
+                    <strong>{formatBronzeDisplay(
+                      adventure.wallets[activeCharacter.id]?.balanceBronze ?? '0',
+                    )}</strong>
                   </p>
-                  <ul className="inventory-list">
-                    {activeInventory.map((item) => (
-                      <li key={item.id}>
-                        <span>
-                          {item.name}
-                          {item.state && item.state !== 'NORMAL' ? ` · ${item.state}` : ''}
-                          {item.description ? <small>{item.description}</small> : null}
-                        </span>
-                        <strong>×{item.quantity}</strong>
-                      </li>
-                    ))}
-                  </ul>
+                  <details className="sheet-block">
+                    <summary>Histórico da carteira</summary>
+                    <ul className="inventory-list">
+                      {(adventure.wallets[activeCharacter.id]?.movements ?? []).slice(0, 10).map((movement) => (
+                        <li key={movement.id}>
+                          <span>
+                            {movement.kind === 'RECEIVE' ? 'Entrada' : movement.kind === 'SPEND' ? 'Saída' : 'Transferência'}
+                            {' · '}{movement.source === 'PURCHASE' ? 'compra' : 'manual'}
+                            <small>{movement.reason}</small>
+                            <small>{new Date(movement.createdAt).toLocaleString('pt-BR')}</small>
+                          </span>
+                          <strong>{formatBronzeDisplay(movement.amountBronze)}</strong>
+                        </li>
+                      ))}
+                      {(adventure.wallets[activeCharacter.id]?.movements.length ?? 0) === 0 && (
+                        <li><span>Sem movimentações registradas.</span></li>
+                      )}
+                    </ul>
+                  </details>
+                  {isLeader && (
+                    <form className="campaign-item-form" onSubmit={(event) => void saveManualWalletOperation(event)}>
+                      <select
+                        value={manualWalletKind}
+                        disabled={Boolean(pendingManualWalletOperation) || savingWallet}
+                        onChange={(event) => setManualWalletKind(
+                          event.target.value === 'SPEND' ? 'SPEND' : 'RECEIVE',
+                        )}
+                        aria-label="Tipo de operação da carteira"
+                      >
+                        <option value="RECEIVE">Conceder</option>
+                        <option value="SPEND">Retirar</option>
+                      </select>
+                      <input
+                        inputMode="numeric"
+                        pattern="[0-9]*"
+                        value={manualWalletAmountBronze}
+                        disabled={Boolean(pendingManualWalletOperation) || savingWallet}
+                        onChange={(event) => setManualWalletAmountBronze(event.target.value)}
+                        placeholder="Quantidade em bronzes"
+                        required
+                      />
+                      <input
+                        value={manualWalletReason}
+                        disabled={Boolean(pendingManualWalletOperation) || savingWallet}
+                        onChange={(event) => setManualWalletReason(event.target.value)}
+                        placeholder="Motivo obrigatório"
+                        maxLength={500}
+                        required
+                      />
+                      <button className="adventure-secondary" type="submit" disabled={savingWallet}>
+                        {savingWallet
+                          ? 'Salvando…'
+                          : pendingManualWalletOperation
+                            ? 'Repetir mesma operação'
+                            : 'Registrar operação'}
+                      </button>
+                    </form>
+                  )}
+                  {(() => {
+                    const load = adventure.carryLoads[activeCharacter.id];
+                    if (!load) return null;
+                    return (
+                      <p className="adventure-clock">
+                        Carga: {load.weightGrams.toLocaleString('pt-BR')} g
+                        {load.status === 'UNCONFIGURED'
+                          ? ' · capacidade não configurada'
+                          : load.status === 'WEIGHT_INCOMPLETE'
+                            ? ' · peso incompleto; configure todos os itens'
+                            : ` / ${load.capacityGrams?.toLocaleString('pt-BR')} g · ${load.status.replaceAll('_', ' ').toLowerCase()}`}
+                      </p>
+                    );
+                  })()}
+                  {activeInventory.length > 0 ? (
+                    <ul className="inventory-list">
+                      {activeInventory.map((item) => (
+                        <li key={item.id}>
+                          <span>
+                            {item.name}
+                            {item.state && item.state !== 'NORMAL' ? ` · ${item.state}` : ''}
+                            {item.description ? <small>{item.description}</small> : null}
+                            {item.weightGrams !== undefined &&
+                              <small>{item.weightGrams.toLocaleString('pt-BR')} g cada</small>}
+                          </span>
+                          <strong>×{item.quantity}</strong>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : <p className="sidebar-empty">Sua mochila ainda está vazia.</p>}
                 </>
-              ) : (
-                <p className="sidebar-empty">Sua mochila ainda está vazia.</p>
               )}
             </section>
           )}
@@ -1145,6 +1676,10 @@ export default function AdventureGame({
                       <p>
                         Nível {character.level} · Defesa {character.defense} · HP {character.currentHp}/{character.maxHp}
                       </p>
+                      <div className="survival-indicators survival-indicators-small">
+                        <SurvivalPie label="Fome" value={character.hunger ?? 100} rules={adventure.survivalRules} />
+                        <SurvivalPie label="Sede" value={character.thirst ?? 100} rules={adventure.survivalRules} />
+                      </div>
                       <div className="roster-stat-grid">
                         {adventure.rules.attributes.map((attribute) => (
                           <span key={attribute.code}>

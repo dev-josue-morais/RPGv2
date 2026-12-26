@@ -1,5 +1,14 @@
 import type { CombatantSheet } from './characters.js';
 import type { GameRules } from './rules.js';
+import type { SurvivalRules } from './survival.js';
+import type { ProgressionRules } from './progression.js';
+import type {
+  CampaignEconomyRules,
+  CarryLoad,
+  GlobalEconomySettings,
+} from './economy.js';
+import type { ItemMechanics } from './items.js';
+import type { CreatureInstanceView } from './creatures.js';
 
 export type AdventureMessageRole = 'PLAYER' | 'GM';
 export type AdventureStatus = 'ACTIVE' | 'ENDED';
@@ -11,8 +20,14 @@ export interface InventoryItem {
   description?: string;
   category?: string;
   weight?: number;
+  weightGrams?: number;
   state?: string;
   catalogItemId?: string;
+  liquidDensityGramsPerLiter?: number;
+  liquidQuantity?: number;
+  liquidCapacity?: number;
+  liquidType?: string;
+  contaminated?: boolean;
 }
 
 export interface CheckDisplay {
@@ -100,6 +115,19 @@ export interface AdventureState {
   campaignItems: CampaignItem[];
   currencyName: string;
   wallets: Record<string, CharacterWallet>;
+  clock: AdventureClock;
+  survivalRules: SurvivalRules;
+  progressionRules: ProgressionRules;
+  economySettings: GlobalEconomySettings;
+  economyRules: CampaignEconomyRules;
+  carryLoads: Record<string, CarryLoad>;
+  creatureInstances: CreatureInstanceView[];
+}
+
+export interface AdventureClock {
+  gameMinutes: number;
+  version: number;
+  updatedAt: string;
 }
 
 export interface CampaignItem {
@@ -108,6 +136,16 @@ export interface CampaignItem {
   description: string;
   category: string;
   weight?: number;
+  weightGrams?: number;
+  basePriceBronze?: string;
+  sellPercent?: number;
+  maxStack: number;
+  itemType: string;
+  liquidDensityGramsPerLiter?: number;
+  globalEntryId?: string;
+  globalSourceVersion?: number;
+  catalogCopyId?: string;
+  mechanics: ItemMechanics;
   availableQuantity?: number;
   properties?: Record<string, unknown>;
   isActive: boolean;
@@ -115,17 +153,23 @@ export interface CampaignItem {
 
 export interface CharacterWallet {
   combatantId: string;
-  balance: number;
+  balanceBronze: string;
   currencyName: string;
   movements: MoneyMovement[];
 }
 
 export interface MoneyMovement {
   id: string;
-  amount: number;
+  amountBronze: string;
   kind: 'RECEIVE' | 'SPEND' | 'TRANSFER';
+  source: 'MANUAL' | 'PURCHASE';
   reason: string;
   actorUserId: string;
+  requestId?: string;
+  balanceBeforeBronze?: string;
+  balanceAfterBronze?: string;
+  itemId?: string;
+  quantity?: number;
   createdAt: string;
 }
 
