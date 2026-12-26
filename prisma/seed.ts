@@ -2,7 +2,11 @@ import { PrismaPg } from '@prisma/adapter-pg';
 import { defaultRules } from '../src/shared/game/rules.js';
 import { defaultProgressionRules } from '../src/shared/game/progression.js';
 import { pendingItemMechanics } from '../src/shared/game/items.js';
-import { PrismaClient } from '../src/generated/prisma/client.js';
+import { Prisma, PrismaClient } from '../src/generated/prisma/client.js';
+
+function jsonValue(value: unknown): Prisma.InputJsonValue {
+  return JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
+}
 
 const connectionString = process.env.DIRECT_URL ?? process.env.DATABASE_URL;
 
@@ -79,7 +83,7 @@ async function seedDefaultRules(): Promise<void> {
       name: 'Limites acumulados de EXP',
       description: 'Limites acumulados que acionam a subida de nível.',
       payload: { experienceThresholds: [...defaultProgressionRules.experienceThresholds] },
-      mechanics: pendingItemMechanics,
+      mechanics: jsonValue(pendingItemMechanics),
       version: 1,
       isActive: true,
     },
@@ -99,7 +103,7 @@ async function seedDefaultRules(): Promise<void> {
         name: `Limite dos níveis ${limit.levelFrom}–${limit.levelTo}`,
         description: `Limite de atributos: ${limit.limit}.`,
         payload: limit,
-        mechanics: pendingItemMechanics,
+        mechanics: jsonValue(pendingItemMechanics),
         version: 1,
         isActive: true,
       },
