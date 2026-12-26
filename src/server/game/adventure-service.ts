@@ -970,7 +970,7 @@ function describeRules(rules: GameRules) {
       code,
       name,
       minValue,
-      maxValue,
+      npcMaxValue: maxValue,
     })),
     skills: rules.skills.map(({
       code,

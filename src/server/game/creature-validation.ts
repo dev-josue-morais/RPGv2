@@ -11,6 +11,7 @@ import type {
   CreatureSnapshot,
 } from '../../shared/game/creatures.js';
 import type { ProgressionRules } from '../../shared/game/progression.js';
+import { progressionPointsBetween } from '../../shared/game/progression.js';
 import { attributeLimitForLevel } from '../../shared/game/progression.js';
 import type { GameRules } from '../../shared/game/rules.js';
 import type {
@@ -162,26 +163,11 @@ export function validateCreatureProposal(
     moneyBronze: property(rewards.moneyBronze, parseMoney),
   };
   const experience = experienceAtLevel(level, progressionRules);
-  const attributePoints = pendingCreaturePoints(
+  const advancementPoints = pendingCreaturePoints(
     level,
     rules.startingLevel,
     progressionRules,
     evolution,
-    'attributePointsPerLevel',
-  );
-  const skillPoints = pendingCreaturePoints(
-    level,
-    rules.startingLevel,
-    progressionRules,
-    evolution,
-    'skillPointsPerLevel',
-  );
-  const advantagePoints = pendingCreaturePoints(
-    level,
-    rules.startingLevel,
-    progressionRules,
-    evolution,
-    'advantagePointsPerLevel',
   );
   const statBlock: CreatureStatBlock = {
     name: sheet.name,
@@ -194,18 +180,14 @@ export function validateCreatureProposal(
     maxHp: sheet.maxHp,
     defense: sheet.defense,
     experience,
-    attributePoints,
-    skillPoints,
-    advantagePoints,
+    advancementPoints,
   };
 
   return {
     sheet: {
       ...sheet,
       experience,
-      attributePoints,
-      skillPoints,
-      advantagePoints,
+      advancementPoints,
     },
     snapshot: {
       schemaVersion: 1,
@@ -238,11 +220,9 @@ function pendingCreaturePoints(
   startingLevel: number,
   rules: ProgressionRules,
   evolution: MechanicalProperty<{ enabled: boolean }>,
-  propertyName: 'attributePointsPerLevel' | 'skillPointsPerLevel' | 'advantagePointsPerLevel',
 ): number {
   if (evolution.status !== 'CONFIGURED' || !evolution.value.enabled || !rules.enabled) return 0;
-  const levelUps = Math.max(0, level - startingLevel);
-  const points = levelUps * rules[propertyName];
+  const points = progressionPointsBetween(startingLevel, level, rules);
   if (!Number.isSafeInteger(points)) invalid('A quantidade inicial de pontos de progressão é inválida.');
   return points;
 }

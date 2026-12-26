@@ -204,7 +204,6 @@ function persistedAdventureRecord(
         experience: 0,
         attributePoints: 0,
         skillPoints: 0,
-        advantagePoints: 0,
       })),
       items,
       wallets: characterIds.map((combatantId) => ({
@@ -565,7 +564,7 @@ test('supplies exact event, distance, and stat bounds to the AI', async () => {
         };
       };
       rules: {
-        attributes: Array<{ code: string; minValue: number; maxValue: number }>;
+        attributes: Array<{ code: string; minValue: number; npcMaxValue: number }>;
         skills: Array<{ code: string; minRank: number; maxRank: number }>;
       };
     };
@@ -595,7 +594,7 @@ test('supplies exact event, distance, and stat bounds to the AI', async () => {
       code: 'potencia',
       name: 'Potência',
       minValue: 0,
-      maxValue: 5,
+      npcMaxValue: 5,
     });
     assert.equal(context.rules.skills[0].minRank, 0);
     assert.equal(context.rules.skills[0].maxRank, 4);
@@ -1184,18 +1183,15 @@ test('memory inventory can be removed entirely and rejects an unknown item ID', 
     category: 'Equipamento',
     maxStack: 10,
     itemType: 'GENERAL',
+    availableQuantity: 2,
     isActive: true,
   });
-  await repository.updateCharacterInventory(
-    created.state.campaign.id,
+  await repository.appendAdventureTurn(inventoryTurn(
     created.state.session.id,
-    'test-user',
     characterId,
-    item.id,
-    2,
-    'NORMAL',
-    'Kit',
-  );
+    'inventory-maintenance-grant',
+    [{ operation: 'ADD', catalogItemId: item.id, quantity: 2 }],
+  ));
   const afterRemoval = await repository.updateCharacterInventory(
     created.state.campaign.id,
     created.state.session.id,

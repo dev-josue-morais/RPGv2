@@ -6,6 +6,7 @@ import type {
 } from '../shared/game/adventure';
 import type { RealtimeEvent } from '../shared/game/realtime';
 import { coinsFromBronze, salePriceInBronze } from '../shared/game/economy';
+import { attributeLimitForLevel, skillPurchaseCostForLevel } from '../shared/game/progression';
 import { apiFetch } from './auth-client';
 import './adventure.css';
 
@@ -103,6 +104,13 @@ export default function AdventureGame({
   const [action, setAction] = useState('');
   const [sending, setSending] = useState(false);
   const [ending, setEnding] = useState(false);
+  const [improvingAttribute, setImprovingAttribute] = useState<string>();
+  const [improvingSkill, setImprovingSkill] = useState<string>();
+  const [pendingAttributeImprovement, setPendingAttributeImprovement] = useState<{
+    requestId: string;
+    combatantId: string;
+    attributeCode: string;
+  }>();
   const [error, setError] = useState<string>();
   const [panel, setPanel] = useState<'sheet' | 'inventory'>();
   const [participants, setParticipants] = useState<CampaignParticipantView[]>([]);
@@ -556,6 +564,72 @@ export default function AdventureGame({
     }
   }
 
+  async function improveAttribute(attributeCode: string): Promise<void> {
+    if (improvingAttribute) return;
+    const operation = pendingAttributeImprovement?.combatantId === activeCharacter.id &&
+      pendingAttributeImprovement.attributeCode === attributeCode
+      ? pendingAttributeImprovement
+      : {
+          requestId: crypto.randomUUID(),
+          combatantId: activeCharacter.id,
+          attributeCode,
+        };
+    setPendingAttributeImprovement(operation);
+    setImprovingAttribute(attributeCode);
+    setError(undefined);
+    try {
+      const response = await apiFetch(
+        `/api/adventures/${encodeURIComponent(adventure.session.id)}/attributes`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            combatantId: operation.combatantId,
+            attributeCode: operation.attributeCode,
+            requestId: operation.requestId,
+          }),
+        },
+      );
+      const body = await readResponse<{ adventure: AdventureState }>(response);
+      setAdventure(body.adventure);
+      onUpdate(body.adventure);
+      setPendingAttributeImprovement(undefined);
+    } catch (improvementError) {
+      setError(improvementError instanceof Error
+        ? improvementError.message
+        : 'Não foi possível aprimorar o atributo.');
+    } finally {
+      setImprovingAttribute(undefined);
+    }
+  }
+
+  async function improveSkill(skillCode: string): Promise<void> {
+    if (improvingSkill) return;
+    setImprovingSkill(skillCode);
+    setError(undefined);
+    try {
+      const response = await apiFetch(
+        `/api/adventures/${encodeURIComponent(adventure.session.id)}/skills`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            combatantId: activeCharacter.id,
+            skillCode,
+            requestId: crypto.randomUUID(),
+          }),
+        },
+      );
+      const body = await readResponse<{ adventure: AdventureState }>(response);
+      setAdventure(body.adventure);
+      onUpdate(body.adventure);
+    } catch (skillError) {
+      setError(skillError instanceof Error ? skillError.message : 'Não foi possível aprimorar a perícia.');
+    } finally {
+      setImprovingSkill(undefined);
+    }
+  }
+
   async function loadCombat(): Promise<void> {
     setCombatLoading(true);
     try {
@@ -798,8 +872,10 @@ export default function AdventureGame({
   const activeCharacterController = roster?.characters.find(
     ({ character }) => character.id === activeCharacter.id,
   )?.controller;
-  const canPurchaseForActiveCharacter =
+  const canControlActiveCharacter =
     isLeader || activeCharacterController?.userId === currentUserId;
+  const canPurchaseForActiveCharacter =
+    canControlActiveCharacter;
 
   useEffect(() => {
     if (isLeader) void loadCopyableCatalog();
@@ -1470,26 +1546,66 @@ export default function AdventureGame({
                       }
                     </small>
                     <span>
-                      Pontos: atributos {activeCharacter.attributePoints ?? 0} · perícias {activeCharacter.skillPoints ?? 0}
+                      Pontos disponíveis: {activeCharacter.advancementPoints ??
+                        ((activeCharacter.attributePoints ?? 0) + (activeCharacter.skillPoints ?? 0))}
                     </span>
                   </div>
                   <div className="sheet-block">
                     <h3>Atributos</h3>
-                    {adventure.rules.attributes.map((attribute) => (
-                      <p key={attribute.code}>
-                        <span>{attribute.name}</span>
-                        <strong>{activeCharacter.attributes[attribute.code] ?? 0}</strong>
-                      </p>
-                    ))}
+                    {adventure.rules.attributes.map((attribute) => {
+                      const value = activeCharacter.attributes[attribute.code] ?? 0;
+                      const limit = attributeLimitForLevel(activeCharacter.level, adventure.progressionRules);
+                      const canImprove = activeCharacter.kind === 'PLAYER' &&
+                        adventure.progressionRules.enabled &&
+                        canControlActiveCharacter;
+                      return (
+                        <p className="attribute-progression-row" key={attribute.code}>
+                          <span>{attribute.name}</span>
+                          <strong>{value}{canImprove ? <small> / {limit}</small> : null}</strong>
+                          {canImprove && (
+                            <button
+                              type="button"
+                              aria-label={`Aprimorar ${attribute.name} por 1 ponto`}
+                              title={`Limite no nível ${activeCharacter.level}: ${limit}`}
+                              disabled={
+                                improvingAttribute !== undefined ||
+                                (activeCharacter.advancementPoints ??
+                                  ((activeCharacter.attributePoints ?? 0) + (activeCharacter.skillPoints ?? 0))) < 1 ||
+                                value >= limit
+                              }
+                              onClick={() => void improveAttribute(attribute.code)}
+                            >
+                              +1
+                            </button>
+                          )}
+                        </p>
+                      );
+                    })}
                   </div>
                   <div className="sheet-block">
                     <h3>Habilidades</h3>
-                    {adventure.rules.skills.map((skill) => (
-                      <p key={skill.code}>
-                        <span>{skill.name}</span>
-                        <strong>{activeCharacter.skills[skill.code] ?? 0}</strong>
-                      </p>
-                    ))}
+                    {adventure.rules.skills.map((skill) => {
+                      const cost = skillPurchaseCostForLevel(activeCharacter.level, adventure.progressionRules);
+                      return (
+                        <p key={skill.code}>
+                          <span>{skill.name}</span>
+                          <strong>{activeCharacter.skills[skill.code] ?? 0}</strong>
+                          {canControlActiveCharacter && activeCharacter.kind === 'PLAYER' && (
+                            <button
+                              type="button"
+                              disabled={improvingSkill !== undefined ||
+                                (activeCharacter.advancementPoints ??
+                                  ((activeCharacter.attributePoints ?? 0) + (activeCharacter.skillPoints ?? 0))) < cost}
+                              onClick={() => void improveSkill(skill.code)}
+                              aria-label={`Aumentar perícia ${skill.name} por ${cost} pontos`}
+                              title={`Custo: ${cost} pontos`}
+                            >
+                              +1
+                            </button>
+                          )}
+                        </p>
+                      );
+                    })}
                   </div>
                 </>
               ) : (

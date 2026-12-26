@@ -1346,6 +1346,28 @@
   color: var(--ink);
 }
 
+.attribute-progression-row button {
+  min-width: 32px;
+  padding: 3px 6px;
+  border: 1px solid #d5c9b2;
+  border-radius: 6px;
+  background: #fffaf0;
+  color: var(--rust);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.attribute-progression-row button:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.attribute-progression-row strong small {
+  color: #77786f;
+  font-size: 9px;
+  font-weight: 500;
+}
+
 .inventory-list {
   display: grid;
   margin: 0;

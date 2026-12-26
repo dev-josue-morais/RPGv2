@@ -2,11 +2,15 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { calculateDerivedStats, validateCharacterDraft } from '../../shared/game/characters.js';
 import { defaultRules } from '../../shared/game/rules.js';
+import { defaultProgressionRules } from '../../shared/game/progression.js';
+import { validateGameRules } from './rules-validation.js';
 import {
   beginCombatTurn,
   consumeTurnAction,
   createNonPlayerCombatant,
   createPlayerCharacter,
+  improveCharacterAttribute,
+  improveCharacterSkill,
   moveCombatant,
   resolveAttack,
   resolveCheck,
@@ -99,6 +103,104 @@ test('cria uma ficha válida e rejeita uma ficha inválida', () => {
   );
   assert.equal(rejected.character, undefined);
   assert.ok(rejected.issues.some((issue) => issue.field === 'name'));
+});
+
+test('a criação usa maxAtCreation sem tratar maxValue como limite de personagem jogador', () => {
+  const rules = structuredClone(defaultRules);
+  const potency = rules.attributes.find((attribute) => attribute.code === 'potencia');
+  assert.ok(potency);
+  potency.maxValue = 2;
+  potency.maxAtCreation = 3;
+  validateGameRules(rules);
+
+  const draft = {
+    ...validDraft,
+    attributes: { ...validDraft.attributes, potencia: 3, intelecto: 2 },
+  };
+  assert.deepEqual(validateCharacterDraft(rules, draft), []);
+  assert.equal(createPlayerCharacter(rules, draft, 'creation-max').character?.attributes.potencia, 3);
+
+  const overLimit = {
+    ...draft,
+    attributes: { ...draft.attributes, potencia: 4, intelecto: 1 },
+  };
+  assert.ok(validateCharacterDraft(rules, overLimit)
+    .some((issue) => issue.field === 'attributes.potencia'));
+});
+
+test('a evolução pode ultrapassar maxAtCreation e respeita o limite de progressão por nível', () => {
+  const atCreationLimit = createPlayerCharacter(
+    defaultRules,
+    { ...validDraft, attributes: { ...validDraft.attributes, potencia: 3, intelecto: 2 } },
+    'evolution-character',
+  ).character;
+  assert.ok(atCreationLimit);
+
+  const atLevelFour = improveCharacterAttribute(
+    defaultRules,
+    defaultProgressionRules,
+    { ...atCreationLimit, level: 4, advancementPoints: 1 },
+    'potencia',
+  );
+  assert.equal(atLevelFour.attributes.potencia, 4);
+  assert.equal(atLevelFour.advancementPoints, 0);
+
+  const beyondLegacyMaximum = improveCharacterAttribute(
+    defaultRules,
+    defaultProgressionRules,
+    {
+      ...atCreationLimit,
+      level: 12,
+      attributes: { ...atCreationLimit.attributes, potencia: 5 },
+      advancementPoints: 1,
+    },
+    'potencia',
+  );
+  assert.equal(beyondLegacyMaximum.attributes.potencia, 6);
+
+  assert.throws(
+    () => improveCharacterAttribute(
+      defaultRules,
+      defaultProgressionRules,
+      {
+        ...atCreationLimit,
+        level: 4,
+        attributes: { ...atCreationLimit.attributes, potencia: 4 },
+        advancementPoints: 1,
+      },
+      'potencia',
+    ),
+    /limite 4 do nível 4/,
+  );
+  assert.throws(
+    () => improveCharacterAttribute(
+      defaultRules,
+      defaultProgressionRules,
+      { ...atCreationLimit, level: 4, advancementPoints: 0 },
+      'potencia',
+    ),
+    /pontos de atributo suficientes/,
+  );
+});
+
+test('compra perícias gastando o custo configurado pela faixa', () => {
+  const character = createPlayerCharacter(defaultRules, validDraft, 'skill-character').character;
+  assert.ok(character);
+  const progression = {
+    ...defaultProgressionRules,
+    attributeLimits: defaultProgressionRules.attributeLimits.map((range) => ({
+      ...range,
+      skillPurchaseCost: 2,
+    })),
+  };
+  const withPoints = { ...character, advancementPoints: 2 };
+  const upgraded = improveCharacterSkill(defaultRules, progression, withPoints, 'atletismo');
+  assert.equal(upgraded.skills.atletismo, 2);
+  assert.equal(upgraded.advancementPoints, 0);
+  assert.throws(
+    () => improveCharacterSkill(defaultRules, progression, { ...upgraded, advancementPoints: 1 }, 'atletismo'),
+    /São necessários 2 pontos/,
+  );
 });
 
 test('resolve testes normais, críticos e falhas com rolagens controladas', () => {
@@ -317,4 +419,26 @@ test('NPCs e monstros usam o mesmo cálculo de HP e Defesa', () => {
   assert.equal(monster.kind, 'MONSTER');
   assert.equal(monster.maxHp, 14);
   assert.equal(monster.defense, 13);
+});
+
+test('NPCs continuam limitados por maxValue, independentemente do limite de progressão', () => {
+  const validNpc = createNonPlayerCombatant(defaultRules, {
+    id: 'npc-at-maximum',
+    name: 'Sentinela',
+    kind: 'NPC',
+    attributes: { ...validDraft.attributes, potencia: 5 },
+    skills: { ...validDraft.skills },
+  });
+  assert.equal(validNpc.attributes.potencia, 5);
+
+  assert.throws(
+    () => createNonPlayerCombatant(defaultRules, {
+      id: 'npc-over-maximum',
+      name: 'Sentinela inválida',
+      kind: 'NPC',
+      attributes: { ...validDraft.attributes, potencia: 6 },
+      skills: { ...validDraft.skills },
+    }),
+    /Valor inválido para atributo potencia/,
+  );
 });

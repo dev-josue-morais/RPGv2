@@ -222,6 +222,58 @@ test('purchase request replay and concurrent duplicate requests cannot double ch
   );
 });
 
+test('campaign item edits retain omitted properties and reject a max stack below carried quantity', async () => {
+  const { repository, adventure, character } = await createTestAdventure();
+  const campaignId = adventure.state.campaign.id;
+  const sessionId = adventure.state.session.id;
+  const item = await repository.upsertCampaignItem(campaignId, 'leader-user', {
+    name: 'Elixir',
+    description: 'Elixir antigo.',
+    category: 'CONSUMÍVEL',
+    basePriceBronze: '1',
+    maxStack: 5,
+    itemType: 'CONSUMABLE',
+    availableQuantity: 3,
+    properties: { kind: 'DRINK', hydration: 25, legacyMix: 'herbal' },
+    isActive: true,
+  });
+  await repository.updateCharacterWallet(
+    campaignId,
+    sessionId,
+    'leader-user',
+    character.id,
+    '10',
+    'RECEIVE',
+    'Saldo inicial',
+    'grant-item-edit',
+  );
+  await repository.purchaseItem(
+    campaignId,
+    sessionId,
+    'leader-user',
+    character.id,
+    item.id,
+    2,
+    'purchase-item-edit',
+  );
+
+  const { properties: _properties, mechanics: _mechanics, ...itemWithoutPayload } = item;
+  const edited = await repository.upsertCampaignItem(campaignId, 'leader-user', {
+    ...itemWithoutPayload,
+    name: 'Elixir atualizado',
+  });
+  assert.deepEqual(edited.properties, item.properties);
+  assert.deepEqual(edited.mechanics, item.mechanics);
+
+  await assert.rejects(
+    repository.upsertCampaignItem(campaignId, 'leader-user', {
+      ...edited,
+      maxStack: 1,
+    }),
+    (error: unknown) => error instanceof CampaignAccessError && error.statusCode === 409,
+  );
+});
+
 test('different concurrent purchases cannot overspend or oversell stock', async () => {
   const { repository, adventure, character } = await createTestAdventure();
   const campaignId = adventure.state.campaign.id;
@@ -262,6 +314,96 @@ test('different concurrent purchases cannot overspend or oversell stock', async 
   assert.equal(state.state.wallets[character.id].balanceBronze, '500');
   assert.equal(state.state.combatantInventories[character.id][0].quantity, 2);
   assert.equal(state.state.campaignItems[0].availableQuantity, 1);
+});
+
+test('direct inventory API cannot grant stock; purchases remain the authorized acquisition path', async () => {
+  const { repository, adventure, character } = await createTestAdventure();
+  const campaignId = adventure.state.campaign.id;
+  const sessionId = adventure.state.session.id;
+  const item = await repository.upsertCampaignItem(campaignId, 'leader-user', {
+    name: 'Ração',
+    description: '',
+    category: 'ALIMENTO',
+    basePriceBronze: '100',
+    maxStack: 5,
+    itemType: 'CONSUMABLE',
+    availableQuantity: 3,
+    isActive: true,
+  });
+  await repository.updateCharacterWallet(
+    campaignId,
+    sessionId,
+    'leader-user',
+    character.id,
+    '1000',
+    'RECEIVE',
+    'Saldo inicial',
+    'grant-direct-inventory',
+  );
+  const authVerifier: AuthVerifier = async (token) =>
+    token === 'leader-token' ? { id: 'leader-user' } : undefined;
+  const server = createApp({ repository, authVerifier }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address() as AddressInfo;
+  const post = (path: string, body: Record<string, unknown>) => fetch(
+    `http://127.0.0.1:${address.port}/api/adventures/${sessionId}/${path}`,
+    {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer leader-token',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    },
+  );
+
+  try {
+    const directGrantFromEmpty = await post('inventory', {
+      combatantId: character.id,
+      itemId: item.id,
+      quantity: 1,
+    });
+    assert.equal(directGrantFromEmpty.status, 409);
+
+    const purchase = await post('purchase', {
+      combatantId: character.id,
+      itemId: item.id,
+      quantity: 2,
+      requestId: 'purchase-direct-inventory-a',
+    });
+    assert.equal(purchase.status, 200);
+
+    const directGrant = await post('inventory', {
+      combatantId: character.id,
+      itemId: item.id,
+      quantity: 3,
+    });
+    assert.equal(directGrant.status, 409);
+
+    const reduction = await post('inventory', {
+      combatantId: character.id,
+      itemId: item.id,
+      quantity: 1,
+      reason: 'Uso de uma unidade',
+    });
+    assert.equal(reduction.status, 200);
+
+    const secondPurchase = await post('purchase', {
+      combatantId: character.id,
+      itemId: item.id,
+      quantity: 1,
+      requestId: 'purchase-direct-inventory-b',
+    });
+    assert.equal(secondPurchase.status, 200);
+
+    const state = await repository.getAdventure(sessionId, 'leader-user');
+    assert.ok(state);
+    assert.equal(state.state.combatantInventories[character.id][0].quantity, 2);
+    assert.equal(state.state.campaignItems.find((campaignItem) => campaignItem.id === item.id)?.availableQuantity, 0);
+  } finally {
+    server.close();
+    await once(server, 'close');
+  }
 });
 
 test('wallet endpoint requires requestId and prevents players from granting money', async () => {

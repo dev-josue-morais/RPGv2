@@ -1,5 +1,9 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { apiFetch } from './auth-client';
+import CatalogMechanicsEditor from './CatalogMechanicsEditor.js';
+import { catalogFieldsForSave, preservedCatalogFields } from './catalog-entry-form.js';
+import { pendingItemMechanics, type ItemKind, type ItemMechanics } from '../shared/game/items.js';
+import type { RuleAttribute, RuleSkill } from '../shared/game/rules.js';
 
 interface CatalogEntry {
   id: string;
@@ -16,6 +20,22 @@ interface CatalogEntry {
   maxStack?: number;
   itemType?: string;
   liquidDensityGramsPerLiter?: number;
+  mechanics?: unknown;
+}
+
+interface RuleConfiguration {
+  creationAttributePoints: number;
+  creationSkillPoints: number;
+  startingLevel: number;
+  hpBase: number;
+  hpPerAttribute: number;
+  hpPerLevel: number;
+  hpAttributeCode: string;
+  defenseBase: number;
+  defenseAttributeCode: string;
+  initiativeAttributeCode: string;
+  initiativeSkillCode: string;
+  criticalMargin: number;
 }
 
 interface EconomySettings {
@@ -43,8 +63,6 @@ const categories = [
   'Regras do RPG',
   'Atributos',
   'Perícias',
-  'Vantagens',
-  'Desvantagens',
   'Itens',
   'Armas e armaduras',
   'Magias e poderes',
@@ -55,10 +73,25 @@ const categories = [
   'Receitas e sobrevivência',
   'Economia',
 ];
+const itemKindOptions: ItemKind[] = [
+  'WEAPON', 'ARMOR', 'SHIELD', 'AMMUNITION', 'FOOD', 'DRINK', 'CONSUMABLE',
+  'CONTAINER', 'BAG', 'TOOL', 'MATERIAL', 'ACCESSORY', 'MAGIC', 'TREASURE',
+  'CLOTHING', 'GENERAL',
+];
 
 export default function AdminPanel({ onBack, onSignOut }: { onBack: () => void; onSignOut: () => void }) {
   const [category, setCategory] = useState(categories[0]);
+  const [activeTab, setActiveTab] = useState('economy');
   const [entries, setEntries] = useState<CatalogEntry[]>([]);
+  const [ruleAttributes, setRuleAttributes] = useState<RuleAttribute[]>([]);
+  const [ruleSkills, setRuleSkills] = useState<RuleSkill[]>([]);
+  const [ruleConfiguration, setRuleConfiguration] = useState<RuleConfiguration>();
+  const [progressionThresholds, setProgressionThresholds] = useState('');
+  const [rangeFrom, setRangeFrom] = useState('1');
+  const [rangeTo, setRangeTo] = useState('3');
+  const [rangeLimit, setRangeLimit] = useState('3');
+  const [rangePointsPerLevel, setRangePointsPerLevel] = useState('1');
+  const [rangeSkillPurchaseCost, setRangeSkillPurchaseCost] = useState('1');
   const [name, setName] = useState('');
   const [slug, setSlug] = useState('');
   const [description, setDescription] = useState('');
@@ -68,14 +101,27 @@ export default function AdminPanel({ onBack, onSignOut }: { onBack: () => void; 
   const [maxStack, setMaxStack] = useState('99');
   const [itemType, setItemType] = useState('GENERAL');
   const [liquidDensityGramsPerLiter, setLiquidDensityGramsPerLiter] = useState('');
+  const [payload, setPayload] = useState<Record<string, unknown>>({});
+  const [mechanics, setMechanics] = useState<ItemMechanics>(pendingItemMechanics);
+  const [isActive, setIsActive] = useState(true);
   const [editingId, setEditingId] = useState<string>();
+  const [editingAttributeCode, setEditingAttributeCode] = useState<string>();
+  const [editingSkillCode, setEditingSkillCode] = useState<string>();
+  const [attributeMinValue, setAttributeMinValue] = useState('0');
+  const [attributeMaxValue, setAttributeMaxValue] = useState('5');
+  const [attributeMaxAtCreation, setAttributeMaxAtCreation] = useState('3');
+  const [attributeSortOrder, setAttributeSortOrder] = useState('1');
+  const [skillDefaultAttributeCode, setSkillDefaultAttributeCode] = useState('');
+  const [skillMinRank, setSkillMinRank] = useState('0');
+  const [skillMaxRank, setSkillMaxRank] = useState('4');
+  const [skillMaxAtCreation, setSkillMaxAtCreation] = useState('2');
+  const [skillSortOrder, setSkillSortOrder] = useState('1');
   const [economySettings, setEconomySettings] = useState<EconomySettings>({
     coinWeightsGrams: { diamond: 5, gold: 10, silver: 8, bronze: 6 },
     defaultSalePercent: 80,
     version: 1,
   });
   const [carryDraft, setCarryDraft] = useState({
-    attributeCode: '',
     baseCapacityGrams: '',
     gramsPerAttributePoint: '',
     comfortablePercent: '',
@@ -95,6 +141,45 @@ export default function AdminPanel({ onBack, onSignOut }: { onBack: () => void; 
     setLoading(true);
     setError(undefined);
     try {
+      if (category === 'Atributos') {
+        const response = await apiFetch('/api/admin/rules/attributes');
+        const body = await response.json() as { attributes?: RuleAttribute[]; error?: string };
+        if (!response.ok) throw new Error(body.error ?? 'Não foi possível carregar os atributos das regras.');
+        setRuleAttributes(body.attributes ?? []);
+        if (editingAttributeCode === undefined) {
+          setAttributeSortOrder(String((body.attributes ?? []).length + 1));
+        }
+        setEntries([]);
+        return;
+      }
+      if (category === 'Perícias') {
+        const response = await apiFetch('/api/admin/rules/skills');
+        const body = await response.json() as { skills?: RuleSkill[]; attributes?: RuleAttribute[]; error?: string };
+        if (!response.ok) throw new Error(body.error ?? 'Não foi possível carregar as perícias das regras.');
+        setRuleSkills(body.skills ?? []);
+        setRuleAttributes(body.attributes ?? []);
+        if (editingSkillCode === undefined) {
+          setSkillSortOrder(String((body.skills ?? []).length + 1));
+          setSkillDefaultAttributeCode(body.attributes?.[0]?.code ?? '');
+        }
+        setEntries([]);
+        return;
+      }
+      if (category === 'Regras do RPG') {
+        const response = await apiFetch('/api/admin/rules/configuration');
+        const body = await response.json() as {
+          configuration?: RuleConfiguration;
+          attributes?: RuleAttribute[];
+          skills?: RuleSkill[];
+          error?: string;
+        };
+        if (!response.ok) throw new Error(body.error ?? 'Não foi possível carregar as regras do RPG.');
+        setRuleConfiguration(body.configuration);
+        setRuleAttributes(body.attributes ?? []);
+        setRuleSkills(body.skills ?? []);
+        setEntries([]);
+        return;
+      }
       const response = await apiFetch(`/api/admin/catalog?category=${encodeURIComponent(category)}`);
       const body = await response.json() as { entries?: CatalogEntry[]; error?: string };
       if (!response.ok) throw new Error(body.error ?? 'Não foi possível carregar o catálogo.');
@@ -107,8 +192,45 @@ export default function AdminPanel({ onBack, onSignOut }: { onBack: () => void; 
   }
 
   useEffect(() => {
-    void load();
-  }, [category]);
+    if (activeTab !== 'economy') void load();
+  }, [category, activeTab]);
+
+  useEffect(() => {
+    if (category !== 'EXP e progressão') return;
+    const thresholdEntry = entries.find((entry) => entry.slug === 'limites-exp-acumulados');
+    setProgressionThresholds(Array.isArray(thresholdEntry?.payload.experienceThresholds)
+      ? thresholdEntry!.payload.experienceThresholds.join(', ')
+      : '');
+  }, [entries, category]);
+
+  function selectCategory(nextCategory: string): void {
+    if (nextCategory !== category) {
+      setName('');
+      setSlug('');
+      setDescription('');
+      setWeightGrams('');
+      setBasePriceBronze('');
+      setSellPercent('');
+      setMaxStack('99');
+      setItemType('GENERAL');
+      setLiquidDensityGramsPerLiter('');
+      setPayload({});
+      setMechanics(pendingItemMechanics);
+      setIsActive(true);
+      setEditingId(undefined);
+      setEditingAttributeCode(undefined);
+      setEditingSkillCode(undefined);
+      setAttributeMinValue('0');
+      setAttributeMaxValue('5');
+      setAttributeMaxAtCreation('3');
+      setSkillDefaultAttributeCode('');
+      setSkillMinRank('0');
+      setSkillMaxRank('4');
+      setSkillMaxAtCreation('2');
+    }
+    setCategory(nextCategory);
+    setActiveTab(nextCategory);
+  }
 
   useEffect(() => {
     void loadEconomySettings();
@@ -123,7 +245,6 @@ export default function AdminPanel({ onBack, onSignOut }: { onBack: () => void; 
       const rules = body.settings.carryCapacityRules;
       if (rules) {
         setCarryDraft({
-          attributeCode: rules.attributeCode,
           baseCapacityGrams: String(rules.baseCapacityGrams),
           gramsPerAttributePoint: String(rules.gramsPerAttributePoint),
           comfortablePercent: String(rules.comfortablePercent),
@@ -146,10 +267,16 @@ export default function AdminPanel({ onBack, onSignOut }: { onBack: () => void; 
     setSavingEconomy(true);
     setError(undefined);
     try {
-      const attributeCode = carryDraft.attributeCode.trim();
-      const carryCapacityRules = attributeCode
+      const hasCarryCapacity = [
+        carryDraft.baseCapacityGrams,
+        carryDraft.gramsPerAttributePoint,
+        carryDraft.comfortablePercent,
+        carryDraft.elevatedPercent,
+        carryDraft.overloadedPercent,
+      ].some((value) => value.trim() !== '');
+      const carryCapacityRules = hasCarryCapacity
         ? {
-            attributeCode,
+            attributeCode: 'potencia',
             baseCapacityGrams: Number(carryDraft.baseCapacityGrams),
             gramsPerAttributePoint: Number(carryDraft.gramsPerAttributePoint),
             comfortablePercent: Number(carryDraft.comfortablePercent),
@@ -191,6 +318,135 @@ export default function AdminPanel({ onBack, onSignOut }: { onBack: () => void; 
     event.preventDefault();
     setError(undefined);
     try {
+      if (category === 'Atributos') {
+        const nextAttribute: RuleAttribute = {
+          code: slug.trim(),
+          name: name.trim(),
+          description: description.trim(),
+          minValue: Number(attributeMinValue),
+          maxValue: Number(attributeMaxValue),
+          maxAtCreation: Number(attributeMaxAtCreation),
+          sortOrder: Number(attributeSortOrder),
+        };
+        const attributes = editingAttributeCode
+          ? ruleAttributes.map((attribute) => attribute.code === editingAttributeCode
+              ? { ...nextAttribute, code: editingAttributeCode }
+              : attribute)
+          : [...ruleAttributes, nextAttribute];
+        const response = await apiFetch('/api/admin/rules/attributes', {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ attributes }),
+        });
+        const body = await response.json() as { attributes?: RuleAttribute[]; error?: string };
+        if (!response.ok) throw new Error(body.error ?? 'Não foi possível salvar os atributos.');
+        setRuleAttributes(body.attributes ?? []);
+        setEditingAttributeCode(undefined);
+        setName('');
+        setSlug('');
+        setDescription('');
+        setAttributeMinValue('0');
+        setAttributeMaxValue('5');
+        setAttributeMaxAtCreation('3');
+        setAttributeSortOrder(String((body.attributes ?? []).length + 1));
+        await load();
+        return;
+      }
+      if (category === 'Perícias') {
+        const nextSkill: RuleSkill = {
+          code: slug.trim(),
+          name: name.trim(),
+          description: description.trim(),
+          defaultAttributeCode: skillDefaultAttributeCode,
+          minRank: Number(skillMinRank),
+          maxRank: Number(skillMaxRank),
+          maxAtCreation: Number(skillMaxAtCreation),
+          sortOrder: Number(skillSortOrder),
+        };
+        const skills = editingSkillCode
+          ? ruleSkills.map((skill) => skill.code === editingSkillCode
+              ? { ...nextSkill, code: editingSkillCode }
+              : skill)
+          : [...ruleSkills, nextSkill];
+        const response = await apiFetch('/api/admin/rules/skills', {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ skills }),
+        });
+        const body = await response.json() as { skills?: RuleSkill[]; error?: string };
+        if (!response.ok) throw new Error(body.error ?? 'Não foi possível salvar as perícias.');
+        setRuleSkills(body.skills ?? []);
+        setEditingSkillCode(undefined);
+        setName('');
+        setSlug('');
+        setDescription('');
+        setSkillMinRank('0');
+        setSkillMaxRank('4');
+        setSkillMaxAtCreation('2');
+        setSkillSortOrder(String((body.skills ?? []).length + 1));
+        await load();
+        return;
+      }
+      if (category === 'Regras do RPG') {
+        if (!ruleConfiguration) throw new Error('As regras do RPG ainda não foram carregadas.');
+        const response = await apiFetch('/api/admin/rules/configuration', {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ configuration: ruleConfiguration }),
+        });
+        const body = await response.json() as { error?: string };
+        if (!response.ok) throw new Error(body.error ?? 'Não foi possível salvar as regras do RPG.');
+        await load();
+        return;
+      }
+      if (category === 'EXP e progressão') {
+        const thresholds = progressionThresholds.split(',').map((value) => Number(value.trim())).filter((value) => Number.isInteger(value));
+        if (thresholds.length !== 30) throw new Error('Informe os 30 limites de EXP separados por vírgula.');
+        const rangePayload = {
+          levelFrom: Number(rangeFrom),
+          levelTo: Number(rangeTo),
+          limit: Number(rangeLimit),
+          pointsPerLevel: Number(rangePointsPerLevel),
+          skillPurchaseCost: Number(rangeSkillPurchaseCost),
+        };
+        const rangeResponse = await apiFetch('/api/admin/catalog', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            id: editingId,
+            category,
+            slug: `limite-niveis-${rangeFrom}-${rangeTo}`,
+            name: `Limite dos níveis ${rangeFrom}–${rangeTo}`,
+            description: `Limite de atributos: ${rangeLimit}; pontos por nível: ${rangePointsPerLevel}; custo de perícia: ${rangeSkillPurchaseCost}.`,
+            payload: rangePayload,
+            isActive: true,
+            version: editingId ? entries.find((entry) => entry.id === editingId)?.version ?? 1 : 1,
+          }),
+        });
+        const rangeBody = await rangeResponse.json() as { error?: string };
+        if (!rangeResponse.ok) throw new Error(rangeBody.error ?? 'Não foi possível salvar a faixa de progressão.');
+        const thresholdEntry = entries.find((entry) => entry.slug === 'limites-exp-acumulados');
+        const thresholdResponse = await apiFetch('/api/admin/catalog', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            id: thresholdEntry?.id,
+            category,
+            slug: 'limites-exp-acumulados',
+            name: 'Limites acumulados de EXP',
+            description: 'Limites acumulados que acionam a subida de nível.',
+            payload: { experienceThresholds: thresholds },
+            isActive: true,
+            version: thresholdEntry?.version ?? 1,
+          }),
+        });
+        const thresholdBody = await thresholdResponse.json() as { error?: string };
+        if (!thresholdResponse.ok) throw new Error(thresholdBody.error ?? 'Não foi possível salvar os limites de EXP.');
+        setEditingId(undefined);
+        await load();
+        return;
+      }
+      const catalogFields = catalogFieldsForSave(payload, mechanics);
       const response = await apiFetch('/api/admin/catalog', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -199,10 +455,10 @@ export default function AdminPanel({ onBack, onSignOut }: { onBack: () => void; 
           slug,
           name,
           description,
-          payload: {},
-          isActive: true,
+          ...catalogFields,
+          isActive,
           id: editingId,
-          ...(['Itens', 'Armas e armaduras', 'Alimentos e bebidas'].includes(category)
+          ...(itemFormVisible
             ? {
                 weightGrams: weightGrams ? Number(weightGrams) : null,
                 basePriceBronze: basePriceBronze || null,
@@ -227,7 +483,11 @@ export default function AdminPanel({ onBack, onSignOut }: { onBack: () => void; 
       setMaxStack('99');
       setItemType('GENERAL');
       setLiquidDensityGramsPerLiter('');
+      setPayload({});
+      setMechanics(pendingItemMechanics);
+      setIsActive(true);
       setEditingId(undefined);
+      setEditingAttributeCode(undefined);
       await load();
     } catch (saveError) {
       setError(saveError instanceof Error ? saveError.message : 'Falha ao salvar.');
@@ -235,6 +495,15 @@ export default function AdminPanel({ onBack, onSignOut }: { onBack: () => void; 
   }
 
   async function deactivate(entry: CatalogEntry): Promise<void> {
+    if (category === 'EXP e progressão') {
+      const response = await apiFetch(`/api/admin/progression/${encodeURIComponent(entry.id)}`, { method: 'DELETE' });
+      if (!response.ok) {
+        setError('Não foi possível excluir o registro de progressão.');
+        return;
+      }
+      await load();
+      return;
+    }
     const response = await apiFetch(`/api/admin/catalog/${encodeURIComponent(entry.id)}`, { method: 'DELETE' });
     if (!response.ok) {
       setError('Não foi possível desativar o conteúdo.');
@@ -256,6 +525,47 @@ export default function AdminPanel({ onBack, onSignOut }: { onBack: () => void; 
     setLiquidDensityGramsPerLiter(
       entry.liquidDensityGramsPerLiter === undefined ? '' : String(entry.liquidDensityGramsPerLiter),
     );
+    setPayload(preservedCatalogFields(entry).payload);
+    setMechanics(entry.mechanics
+      ? catalogFieldsForSave(entry.payload, entry.mechanics).mechanics
+      : pendingItemMechanics);
+    setIsActive(entry.isActive);
+  }
+
+  function editProgressionEntry(entry: CatalogEntry): void {
+    setEditingId(entry.id);
+    if (entry.slug === 'limites-exp-acumulados') return;
+    setRangeFrom(String(typeof entry.payload.levelFrom === 'number' ? entry.payload.levelFrom : 1));
+    setRangeTo(String(typeof entry.payload.levelTo === 'number' ? entry.payload.levelTo : 3));
+    setRangeLimit(String(typeof entry.payload.limit === 'number' ? entry.payload.limit : 3));
+    setRangePointsPerLevel(String(typeof entry.payload.pointsPerLevel === 'number' ? entry.payload.pointsPerLevel : 1));
+    setRangeSkillPurchaseCost(String(typeof entry.payload.skillPurchaseCost === 'number' ? entry.payload.skillPurchaseCost : 1));
+  }
+
+  function editAttribute(attribute: RuleAttribute): void {
+    setEditingAttributeCode(attribute.code);
+    setEditingId(undefined);
+    setName(attribute.name);
+    setSlug(attribute.code);
+    setDescription(attribute.description);
+    setAttributeMinValue(String(attribute.minValue));
+    setAttributeMaxValue(String(attribute.maxValue));
+    setAttributeMaxAtCreation(String(attribute.maxAtCreation));
+    setAttributeSortOrder(String(attribute.sortOrder));
+  }
+
+  function editSkill(skill: RuleSkill): void {
+    setEditingSkillCode(skill.code);
+    setEditingAttributeCode(undefined);
+    setEditingId(undefined);
+    setName(skill.name);
+    setSlug(skill.code);
+    setDescription(skill.description);
+    setSkillDefaultAttributeCode(skill.defaultAttributeCode);
+    setSkillMinRank(String(skill.minRank));
+    setSkillMaxRank(String(skill.maxRank));
+    setSkillMaxAtCreation(String(skill.maxAtCreation));
+    setSkillSortOrder(String(skill.sortOrder));
   }
 
   function duplicateEntry(entry: CatalogEntry): void {
@@ -271,6 +581,20 @@ export default function AdminPanel({ onBack, onSignOut }: { onBack: () => void; 
     setLiquidDensityGramsPerLiter(
       entry.liquidDensityGramsPerLiter === undefined ? '' : String(entry.liquidDensityGramsPerLiter),
     );
+    setPayload(preservedCatalogFields(entry).payload);
+    setMechanics(entry.mechanics
+      ? catalogFieldsForSave(entry.payload, entry.mechanics).mechanics
+      : pendingItemMechanics);
+    setIsActive(true);
+  }
+
+  function updateLegacyNumber(key: 'satiety' | 'hydration' | 'capacity', value: string): void {
+    setPayload((current) => {
+      const next = { ...current };
+      if (value === '') delete next[key];
+      else if (Number.isFinite(Number(value))) next[key] = Number(value);
+      return next;
+    });
   }
 
   async function reactivate(entry: CatalogEntry): Promise<void> {
@@ -289,6 +613,27 @@ export default function AdminPanel({ onBack, onSignOut }: { onBack: () => void; 
     }
   }
 
+  const hasConfiguredMechanics = [
+    mechanics.kind,
+    mechanics.category,
+    mechanics.subcategory,
+    mechanics.stackLimit,
+    mechanics.consumable,
+    mechanics.equipment,
+    mechanics.requirements,
+    mechanics.weapon,
+    mechanics.protection,
+    mechanics.ammunition,
+    mechanics.durability,
+    mechanics.effects,
+    mechanics.storage,
+  ].some((property) => property.status !== 'PENDING');
+  const itemFormVisible = ['Itens', 'Armas e armaduras', 'Alimentos e bebidas'].includes(category) ||
+    editingId !== undefined ||
+    Object.keys(payload).length > 0 ||
+    itemType !== 'GENERAL' ||
+    hasConfiguredMechanics;
+
   return (
     <main className="app-shell">
       <header className="topbar">
@@ -299,29 +644,52 @@ export default function AdminPanel({ onBack, onSignOut }: { onBack: () => void; 
       <section className="lobby-content">
         <p className="adventure-kicker">CATÁLOGO GLOBAL</p>
         <h1>Conteúdo autorizado do aplicativo</h1>
-        <section className="lobby-card">
+        <div className="admin-tab-picker">
+          <label htmlFor="admin-section-select">Seção administrativa</label>
+          <select
+            id="admin-section-select"
+            value={activeTab}
+            onChange={(event) => {
+              const nextTab = event.target.value;
+              if (nextTab === 'economy') setActiveTab(nextTab);
+              else selectCategory(nextTab);
+            }}
+          >
+            <option value="economy">Economia global</option>
+            {categories.map((item) => (
+              <option key={item} value={item}>
+                {item === 'Economia' ? 'Catálogo econômico' : item}
+              </option>
+            ))}
+          </select>
+        </div>
+        {error && <p className="adventure-error" role="alert">{error}</p>}
+        {activeTab === 'economy' ? (
+        <section className="lobby-card admin-tab-panel">
           <h2>Economia global</h2>
           <form className="adventure-field" onSubmit={(event) => void saveEconomySettings(event)}>
             <fieldset>
               <legend>Peso das moedas (gramas)</legend>
-              {(['diamond', 'gold', 'silver', 'bronze'] as const).map((coin) => (
-                <label key={coin}>
-                  {({ diamond: 'Diamante', gold: 'Ouro', silver: 'Prata', bronze: 'Bronze' })[coin]}
-                  <input
-                    type="number"
-                    min="0"
-                    step="1"
-                    value={economySettings.coinWeightsGrams[coin]}
-                    onChange={(event) => setEconomySettings((current) => ({
-                      ...current,
-                      coinWeightsGrams: {
-                        ...current.coinWeightsGrams,
-                        [coin]: Number(event.target.value),
-                      },
-                    }))}
-                  />
-                </label>
-              ))}
+              <div className="coin-weight-grid">
+                {(['diamond', 'gold', 'silver', 'bronze'] as const).map((coin) => (
+                  <label key={coin}>
+                    {({ diamond: 'Diamante', gold: 'Ouro', silver: 'Prata', bronze: 'Bronze' })[coin]}
+                    <input
+                      type="number"
+                      min="0"
+                      step="1"
+                      value={economySettings.coinWeightsGrams[coin]}
+                      onChange={(event) => setEconomySettings((current) => ({
+                        ...current,
+                        coinWeightsGrams: {
+                          ...current.coinWeightsGrams,
+                          [coin]: Number(event.target.value),
+                        },
+                      }))}
+                    />
+                  </label>
+                ))}
+              </div>
             </fieldset>
             <label>Percentual global de venda (%)
               <input
@@ -337,14 +705,8 @@ export default function AdminPanel({ onBack, onSignOut }: { onBack: () => void; 
               />
             </label>
             <fieldset>
-              <legend>Capacidade de carga (opcional; não há fórmula padrão)</legend>
-              <label>Atributo usado
-                <input
-                  value={carryDraft.attributeCode}
-                  onChange={(event) => setCarryDraft((current) => ({ ...current, attributeCode: event.target.value }))}
-                  placeholder="Código do atributo, por exemplo vigor"
-                />
-              </label>
+              <legend>Capacidade de carga (opcional)</legend>
+              <small>O atributo de carga é fixo: Potência (Força).</small>
               <label>Capacidade-base (g)
                 <input type="number" min="0" step="1" value={carryDraft.baseCapacityGrams}
                   onChange={(event) => setCarryDraft((current) => ({ ...current, baseCapacityGrams: event.target.value }))} />
@@ -365,14 +727,14 @@ export default function AdminPanel({ onBack, onSignOut }: { onBack: () => void; 
                 <input type="number" min="0" max="100" step="1" value={carryDraft.overloadedPercent}
                   onChange={(event) => setCarryDraft((current) => ({ ...current, overloadedPercent: event.target.value }))} />
               </label>
-              <label>
+              <label className="admin-checkbox-row">
                 <input type="checkbox" checked={carryDraft.allowOverload}
                   onChange={(event) => setCarryDraft((current) => ({
                     ...current,
                     allowOverload: event.target.checked,
                     maxLoadPercent: event.target.checked ? (current.maxLoadPercent === '100' ? '150' : current.maxLoadPercent) : '100',
                   }))} />
-                Permitir exceder 100% da capacidade
+                <span>Permitir exceder 100% da capacidade</span>
               </label>
               {carryDraft.allowOverload && (
                 <label>Limite absoluto de carga (%)
@@ -388,10 +750,10 @@ export default function AdminPanel({ onBack, onSignOut }: { onBack: () => void; 
                 <input type="number" min="0" max="100" step="1" value={carryDraft.physicalActionPenaltyPercent}
                   onChange={(event) => setCarryDraft((current) => ({ ...current, physicalActionPenaltyPercent: event.target.value }))} />
               </label>
-              <label>
+              <label className="admin-checkbox-row">
                 <input type="checkbox" checked={carryDraft.restrictNewItems}
                   onChange={(event) => setCarryDraft((current) => ({ ...current, restrictNewItems: event.target.checked }))} />
-                Restringir novos itens acima da faixa elevada
+                <span>Restringir novos itens acima da faixa elevada</span>
               </label>
             </fieldset>
             <button className="adventure-primary" type="submit" disabled={savingEconomy}>
@@ -399,70 +761,236 @@ export default function AdminPanel({ onBack, onSignOut }: { onBack: () => void; 
             </button>
           </form>
         </section>
-        <div className="lobby-grid">
-          <section className="lobby-card">
-            <h2>Categorias</h2>
-            <div className="admin-category-list">
-              {categories.map((item) => (
-                <button
-                  type="button"
-                  key={item}
-                  className={category === item ? 'is-selected' : ''}
-                  onClick={() => setCategory(item)}
-                >
-                  {item}
-                </button>
-              ))}
-            </div>
-          </section>
-          <section className="lobby-card">
+        ) : (
+          <section className="lobby-card admin-tab-panel">
             <h2>{category}</h2>
-            {error && <p className="adventure-error" role="alert">{error}</p>}
+            <div className="admin-catalog-workspace">
+              <section className="admin-catalog-list-section">
+                <h3>Conteúdos cadastrados</h3>
             {loading ? <p>Carregando…</p> : (
               <div className="admin-entry-list">
-                {entries.map((entry) => (
-                  <div className="admin-entry" key={entry.id}>
-                    <strong>{entry.name}</strong>
-                    <small>v{entry.version} · {entry.isActive ? 'Ativo' : 'Inativo'}</small>
-                    <p>{entry.description}</p>
-                    {(entry.weightGrams !== undefined || entry.basePriceBronze !== undefined) && (
-                      <small>
-                        {entry.weightGrams === undefined ? 'Peso pendente' : `${entry.weightGrams} g`}
-                        {entry.basePriceBronze === undefined ? ' · preço pendente' : ` · ${entry.basePriceBronze} bronzes`}
-                        {entry.sellPercent === undefined ? '' : ` · venda ${entry.sellPercent}%`}
-                        {entry.maxStack === undefined ? '' : ` · pilha ${entry.maxStack}`}
-                      </small>
-                    )}
-                    <button type="button" onClick={() => editEntry(entry)}>Editar</button>
-                    <button type="button" onClick={() => duplicateEntry(entry)}>Duplicar</button>
-                    {entry.isActive && (
-                      <button type="button" onClick={() => void deactivate(entry)}>Desativar</button>
-                    )}
-                    {!entry.isActive && (
-                      <button type="button" onClick={() => void reactivate(entry)}>Reativar</button>
-                    )}
-                  </div>
-                ))}
-                {entries.length === 0 && <p>Nenhum conteúdo cadastrado.</p>}
+                {category === 'Atributos'
+                  ? ruleAttributes.map((attribute) => (
+                      <div className="admin-entry" key={attribute.code}>
+                        <strong>{attribute.name}</strong>
+                        <small>{attribute.code} · mínimo {attribute.minValue} · máximo {attribute.maxValue} · máximo na criação {attribute.maxAtCreation}</small>
+                        <p>{attribute.description}</p>
+                        <button type="button" onClick={() => editAttribute(attribute)}>Editar</button>
+                      </div>
+                    ))
+                  : category === 'Regras do RPG'
+                    ? (ruleConfiguration ? (
+                      <div className="admin-entry">
+                        <strong>Configuração mecânica</strong>
+                        <small>v{ruleConfiguration ? 'atual' : ''} · {ruleConfiguration.startingLevel} nível inicial · {ruleConfiguration.creationAttributePoints} pontos de atributos</small>
+                        <p>HP, Defesa, Iniciativa e margem crítica do conjunto de regras.</p>
+                        <button type="button" onClick={() => undefined}>Editando no formulário</button>
+                      </div>
+                    ) : <p>Nenhuma configuração carregada.</p>)
+                  : category === 'Perícias'
+                    ? ruleSkills.map((skill) => (
+                        <div className="admin-entry" key={skill.code}>
+                          <strong>{skill.name}</strong>
+                          <small>{skill.code} · atributo {skill.defaultAttributeCode} · posto mínimo {skill.minRank} · máximo {skill.maxRank} · criação {skill.maxAtCreation}</small>
+                          <p>{skill.description}</p>
+                          <button type="button" onClick={() => editSkill(skill)}>Editar</button>
+                        </div>
+                      ))
+                  : entries.map((entry) => (
+                      <div className="admin-entry" key={entry.id}>
+                        <strong>{entry.name}</strong>
+                        <small>v{entry.version} · {entry.isActive ? 'Ativo' : 'Inativo'}</small>
+                        <p>{entry.description}</p>
+                        {(entry.weightGrams !== undefined || entry.basePriceBronze !== undefined) && (
+                          <small>
+                            {entry.weightGrams === undefined ? 'Peso pendente' : `${entry.weightGrams} g`}
+                            {entry.basePriceBronze === undefined ? ' · preço pendente' : ` · ${entry.basePriceBronze} bronzes`}
+                            {entry.sellPercent === undefined ? '' : ` · venda ${entry.sellPercent}%`}
+                            {entry.maxStack === undefined ? '' : ` · pilha ${entry.maxStack}`}
+                          </small>
+                        )}
+                        <button type="button" onClick={() => category === 'EXP e progressão' ? editProgressionEntry(entry) : editEntry(entry)}>Editar</button>
+                        {category !== 'EXP e progressão' && (
+                          <button type="button" onClick={() => duplicateEntry(entry)}>Duplicar</button>
+                        )}
+                        {entry.isActive && (
+                         <button type="button" onClick={() => void deactivate(entry)}>
+                           {category === 'EXP e progressão' ? 'Excluir' : 'Desativar'}
+                         </button>
+                        )}
+                        {!entry.isActive && category !== 'EXP e progressão' && (
+                          <button type="button" onClick={() => void reactivate(entry)}>Reativar</button>
+                        )}
+                      </div>
+                    ))}
+                {category === 'Atributos' && ruleAttributes.length === 0 && <p>Nenhum atributo cadastrado.</p>}
+                {category === 'Perícias' && ruleSkills.length === 0 && <p>Nenhuma perícia cadastrada.</p>}
+                {category !== 'Atributos' && category !== 'Perícias' && category !== 'Regras do RPG' && entries.length === 0 && <p>Nenhum conteúdo cadastrado.</p>}
               </div>
             )}
+              </section>
+              <section className="admin-catalog-form-section">
+                <h3>{category === 'Regras do RPG' ? 'Editar regras do RPG' : editingId || editingAttributeCode || editingSkillCode ? 'Editar conteúdo' : 'Adicionar conteúdo'}</h3>
             <form className="adventure-field" onSubmit={(event) => void save(event)}>
+              {category !== 'Regras do RPG' && category !== 'EXP e progressão' && (
+                <>
               <label>Nome
                 <input value={name} onChange={(event) => setName(event.target.value)} required minLength={2} maxLength={80} />
               </label>
               <label>Identificador
-                <input value={slug} onChange={(event) => setSlug(event.target.value)} required pattern="[a-z0-9-]+" />
+                <input
+                  value={slug}
+                  onChange={(event) => setSlug(event.target.value)}
+                  required
+                  disabled={(category === 'Atributos' && editingAttributeCode !== undefined) ||
+                    (category === 'Perícias' && editingSkillCode !== undefined)}
+                  pattern={category === 'Atributos' || category === 'Perícias' ? '[a-z][a-z0-9_]*' : '[a-z0-9-]+'}
+                />
               </label>
               <label>Descrição
                 <textarea value={description} onChange={(event) => setDescription(event.target.value)} maxLength={5000} />
               </label>
-              {['Itens', 'Armas e armaduras', 'Alimentos e bebidas'].includes(category) && (
+                </>
+              )}
+              {category === 'Atributos' && (
+                <>
+                  <label>Valor mínimo
+                    <input type="number" min="0" step="1" value={attributeMinValue}
+                      onChange={(event) => setAttributeMinValue(event.target.value)} required />
+                  </label>
+                  <label>Valor máximo
+                    <input type="number" min="0" step="1" value={attributeMaxValue}
+                      onChange={(event) => setAttributeMaxValue(event.target.value)} required />
+                  </label>
+                  <label>Máximo permitido na criação
+                    <input type="number" min="0" step="1" value={attributeMaxAtCreation}
+                      onChange={(event) => setAttributeMaxAtCreation(event.target.value)} required />
+                  </label>
+                  <label>Ordem
+                    <input type="number" min="0" step="1" value={attributeSortOrder}
+                      onChange={(event) => setAttributeSortOrder(event.target.value)} required />
+                  </label>
+                  <small>Salvar cria uma nova versão padrão das regras; campanhas existentes permanecem na versão atual.</small>
+                </>
+              )}
+              {category === 'Perícias' && (
+                <>
+                  <label>Atributo padrão
+                    <select value={skillDefaultAttributeCode} onChange={(event) => setSkillDefaultAttributeCode(event.target.value)} required>
+                      {ruleAttributes.map((attribute) => (
+                        <option key={attribute.code} value={attribute.code}>{attribute.name}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>Posto mínimo
+                    <input type="number" min="0" step="1" value={skillMinRank}
+                      onChange={(event) => setSkillMinRank(event.target.value)} required />
+                  </label>
+                  <label>Posto máximo
+                    <input type="number" min="0" step="1" value={skillMaxRank}
+                      onChange={(event) => setSkillMaxRank(event.target.value)} required />
+                  </label>
+                  <label>Máximo permitido na criação
+                    <input type="number" min="0" step="1" value={skillMaxAtCreation}
+                      onChange={(event) => setSkillMaxAtCreation(event.target.value)} required />
+                  </label>
+                  <label>Ordem
+                    <input type="number" min="0" step="1" value={skillSortOrder}
+                      onChange={(event) => setSkillSortOrder(event.target.value)} required />
+                  </label>
+                  <small>Salvar cria uma nova versão padrão das regras; campanhas existentes permanecem na versão atual.</small>
+                </>
+              )}
+              {category === 'Regras do RPG' && ruleConfiguration && (
+                <>
+                  <label>Pontos de atributos na criação
+                    <input type="number" min="0" step="1" value={ruleConfiguration.creationAttributePoints}
+                      onChange={(event) => setRuleConfiguration((current) => current && ({ ...current, creationAttributePoints: Number(event.target.value) }))} />
+                  </label>
+                  <label>Pontos de perícias na criação
+                    <input type="number" min="0" step="1" value={ruleConfiguration.creationSkillPoints}
+                      onChange={(event) => setRuleConfiguration((current) => current && ({ ...current, creationSkillPoints: Number(event.target.value) }))} />
+                  </label>
+                  <label>Nível inicial
+                    <input type="number" min="1" step="1" value={ruleConfiguration.startingLevel}
+                      onChange={(event) => setRuleConfiguration((current) => current && ({ ...current, startingLevel: Number(event.target.value) }))} />
+                  </label>
+                  <label>HP base
+                    <input type="number" min="1" step="1" value={ruleConfiguration.hpBase}
+                      onChange={(event) => setRuleConfiguration((current) => current && ({ ...current, hpBase: Number(event.target.value) }))} />
+                  </label>
+                  <label>HP por ponto do atributo
+                    <input type="number" min="0" step="1" value={ruleConfiguration.hpPerAttribute}
+                      onChange={(event) => setRuleConfiguration((current) => current && ({ ...current, hpPerAttribute: Number(event.target.value) }))} />
+                  </label>
+                  <label>HP por nível
+                    <input type="number" min="0" step="1" value={ruleConfiguration.hpPerLevel}
+                      onChange={(event) => setRuleConfiguration((current) => current && ({ ...current, hpPerLevel: Number(event.target.value) }))} />
+                  </label>
+                  <label>Atributo de HP
+                    <select value={ruleConfiguration.hpAttributeCode}
+                      onChange={(event) => setRuleConfiguration((current) => current && ({ ...current, hpAttributeCode: event.target.value }))}>
+                      {ruleAttributes.map((attribute) => <option key={attribute.code} value={attribute.code}>{attribute.name}</option>)}
+                    </select>
+                  </label>
+                  <label>Defesa base
+                    <input type="number" min="0" step="1" value={ruleConfiguration.defenseBase}
+                      onChange={(event) => setRuleConfiguration((current) => current && ({ ...current, defenseBase: Number(event.target.value) }))} />
+                  </label>
+                  <label>Atributo de Defesa
+                    <select value={ruleConfiguration.defenseAttributeCode}
+                      onChange={(event) => setRuleConfiguration((current) => current && ({ ...current, defenseAttributeCode: event.target.value }))}>
+                      {ruleAttributes.map((attribute) => <option key={attribute.code} value={attribute.code}>{attribute.name}</option>)}
+                    </select>
+                  </label>
+                  <label>Atributo de Iniciativa
+                    <select value={ruleConfiguration.initiativeAttributeCode}
+                      onChange={(event) => setRuleConfiguration((current) => current && ({ ...current, initiativeAttributeCode: event.target.value }))}>
+                      {ruleAttributes.map((attribute) => <option key={attribute.code} value={attribute.code}>{attribute.name}</option>)}
+                    </select>
+                  </label>
+                  <label>Perícia de Iniciativa
+                    <select value={ruleConfiguration.initiativeSkillCode}
+                      onChange={(event) => setRuleConfiguration((current) => current && ({ ...current, initiativeSkillCode: event.target.value }))}>
+                      {ruleSkills.map((skill) => <option key={skill.code} value={skill.code}>{skill.name}</option>)}
+                    </select>
+                  </label>
+                  <label>Margem crítica
+                    <input type="number" min="1" step="1" value={ruleConfiguration.criticalMargin}
+                      onChange={(event) => setRuleConfiguration((current) => current && ({ ...current, criticalMargin: Number(event.target.value) }))} />
+                  </label>
+                  <small>Salvar cria uma nova versão padrão das regras; campanhas existentes permanecem na versão atual.</small>
+                </>
+              )}
+              {category === 'EXP e progressão' && (
+                <>
+                  <label>Limites acumulados de EXP (30 valores separados por vírgula)
+                    <textarea value={progressionThresholds} onChange={(event) => setProgressionThresholds(event.target.value)} />
+                  </label>
+                  <label>Nível inicial da faixa
+                    <input type="number" min="1" max="30" value={rangeFrom} onChange={(event) => setRangeFrom(event.target.value)} />
+                  </label>
+                  <label>Nível final da faixa
+                    <input type="number" min="1" max="30" value={rangeTo} onChange={(event) => setRangeTo(event.target.value)} />
+                  </label>
+                  <label>Limite de atributo
+                    <input type="number" min="0" max="20" value={rangeLimit} onChange={(event) => setRangeLimit(event.target.value)} />
+                  </label>
+                  <label>Pontos de atributos/perícias por nível
+                    <input type="number" min="0" max="20" value={rangePointsPerLevel} onChange={(event) => setRangePointsPerLevel(event.target.value)} />
+                  </label>
+                  <label>Custo de pontos para comprar uma perícia
+                    <input type="number" min="1" max="20" value={rangeSkillPurchaseCost} onChange={(event) => setRangeSkillPurchaseCost(event.target.value)} />
+                  </label>
+                </>
+              )}
+              {itemFormVisible && (
                 <>
                   <label>Peso (g)
                     <input type="number" min="0" step="1" value={weightGrams}
                       onChange={(event) => setWeightGrams(event.target.value)} />
                   </label>
-                  <label>Preço-base (bronzes)
+                  <label>Preço de compra (bronzes)
                     <input inputMode="numeric" pattern="[0-9]*" value={basePriceBronze}
                       onChange={(event) => setBasePriceBronze(event.target.value)} />
                   </label>
@@ -475,20 +1003,100 @@ export default function AdminPanel({ onBack, onSignOut }: { onBack: () => void; 
                       onChange={(event) => setMaxStack(event.target.value)} />
                   </label>
                   <label>Tipo do item
-                    <input value={itemType} onChange={(event) => setItemType(event.target.value)} maxLength={40} />
+                    <select value={itemType} onChange={(event) => setItemType(event.target.value)}>
+                      {!itemKindOptions.some((kindOption) => kindOption === itemType) && (
+                        <option value={itemType}>Valor legado: {itemType}</option>
+                      )}
+                      {itemKindOptions.map((kindOption) => (
+                        <option key={kindOption} value={kindOption}>{kindOption}</option>
+                      ))}
+                    </select>
                   </label>
                   <label>Densidade do líquido (g/L, opcional)
                     <input type="number" min="1" step="1" value={liquidDensityGramsPerLiter}
                       onChange={(event) => setLiquidDensityGramsPerLiter(event.target.value)} />
                   </label>
+                  <fieldset>
+                    <legend>Alimentação e propriedades legadas</legend>
+                    <label>Tipo de propriedade legada
+                      <select
+                        value={typeof payload.kind === 'string' ? payload.kind : ''}
+                        onChange={(event) => setPayload((current) => {
+                          const next = { ...current };
+                          if (event.target.value) next.kind = event.target.value;
+                          else delete next.kind;
+                          return next;
+                        })}
+                      >
+                        <option value="">Não definido</option>
+                        {typeof payload.kind === 'string' &&
+                          !['FOOD', 'DRINK', 'CONTAINER'].includes(payload.kind) && (
+                            <option value={payload.kind}>Legado: {payload.kind}</option>
+                          )}
+                        <option value="FOOD">Alimento</option>
+                        <option value="DRINK">Bebida</option>
+                        <option value="CONTAINER">Recipiente</option>
+                      </select>
+                    </label>
+                    {(payload.kind === 'FOOD' || mechanics.kind.status === 'CONFIGURED' &&
+                      mechanics.kind.value === 'FOOD' || 'satiety' in payload) && (
+                      <label>Saciedade (propriedade legada)
+                        <input
+                          type="number"
+                          step="any"
+                          value={typeof payload.satiety === 'number' ? payload.satiety : ''}
+                          onChange={(event) => updateLegacyNumber('satiety', event.target.value)}
+                        />
+                      </label>
+                    )}
+                    {(payload.kind === 'DRINK' || mechanics.kind.status === 'CONFIGURED' &&
+                      mechanics.kind.value === 'DRINK' || 'hydration' in payload) && (
+                      <label>Hidratação (propriedade legada)
+                        <input
+                          type="number"
+                          step="any"
+                          value={typeof payload.hydration === 'number' ? payload.hydration : ''}
+                          onChange={(event) => updateLegacyNumber('hydration', event.target.value)}
+                        />
+                      </label>
+                    )}
+                    {(payload.kind === 'CONTAINER' || mechanics.kind.status === 'CONFIGURED' &&
+                      mechanics.kind.value === 'CONTAINER' || 'capacity' in payload) && (
+                      <label>Capacidade legada (unidades usadas pelo jogo)
+                        <input
+                          type="number"
+                          min="0"
+                          step="any"
+                          value={typeof payload.capacity === 'number' ? payload.capacity : ''}
+                          onChange={(event) => updateLegacyNumber('capacity', event.target.value)}
+                        />
+                      </label>
+                    )}
+                    <small>Outras propriedades JSON legadas são mantidas sem alteração.</small>
+                  </fieldset>
+                  <CatalogMechanicsEditor value={mechanics} onChange={setMechanics} />
+                  <fieldset>
+                    <legend>Disponibilidade e condição</legend>
+                    <label>
+                      <input type="checkbox" checked={isActive}
+                        onChange={(event) => setIsActive(event.target.checked)} />
+                      Disponível no catálogo
+                    </label>
+                    <small>
+                      Disponibilidade no catálogo é global; quantidade em estoque é configurada por campanha.
+                      O esquema configura durabilidade máxima e perda por uso, mas não define condição atual do item.
+                    </small>
+                  </fieldset>
                 </>
               )}
               <button className="adventure-primary" type="submit">
-                {editingId ? 'Salvar alterações' : 'Cadastrar'}
+                {category === 'Regras do RPG' || editingId || editingAttributeCode || editingSkillCode ? 'Salvar alterações' : 'Cadastrar'}
               </button>
             </form>
+              </section>
+            </div>
           </section>
-        </div>
+        )}
       </section>
     </main>
   );

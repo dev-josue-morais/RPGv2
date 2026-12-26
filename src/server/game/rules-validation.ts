@@ -31,6 +31,7 @@ export function validateGameRules(rules: GameRules): void {
     (definition) => definition.maxValue,
     (definition) => definition.maxAtCreation,
     'atributo',
+    false,
   );
   validateDefinitions(
     rules.skills,
@@ -124,6 +125,7 @@ function validateDefinitions<T extends { code: string }>(
   getMaximum: (definition: T) => number,
   getCreationMaximum: (definition: T) => number,
   label: string,
+  requireCreationMaximumBelowMaximum = true,
 ): void {
   const codes = new Set<string>();
   let minimumTotal = 0;
@@ -141,8 +143,9 @@ function validateDefinitions<T extends { code: string }>(
       !Number.isInteger(maximum) ||
       !Number.isInteger(creationMaximum) ||
       minimum < 0 ||
+      minimum > maximum ||
       minimum > creationMaximum ||
-      creationMaximum > maximum
+      (requireCreationMaximumBelowMaximum && creationMaximum > maximum)
     ) {
       throw new Error(`A definição de ${label} ${definition.code} é inválida.`);
     }

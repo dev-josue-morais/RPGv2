@@ -4,6 +4,7 @@ import {
   calculateDerivedStats,
   type CombatantSheet,
 } from '../../shared/game/characters.js';
+import { improveCharacterAttribute, improveCharacterSkill } from './engine.js';
 import type {
   AdventureEvent,
   CombatState,
@@ -27,12 +28,14 @@ import {
 import {
   defaultRules,
   type AttackStyle,
+  type RuleAttribute,
+  type RuleSkill,
   type GameRules,
   type RangeBand,
 } from '../../shared/game/rules.js';
 import { validateGameRules } from './rules-validation.js';
 import { defaultSurvivalRules, normalizeSurvivalRules, type SurvivalRules } from '../../shared/game/survival.js';
-import { defaultProgressionRules, normalizeProgressionRules, levelForExperience, type ProgressionRules } from '../../shared/game/progression.js';
+import { defaultProgressionRules, normalizeProgressionRules, levelForExperience, progressionPointsBetween, type ProgressionRules } from '../../shared/game/progression.js';
 import { Prisma, PrismaClient } from '../../generated/prisma/client.js';
 import {
   getPhysicalSlotClaims,
@@ -216,7 +219,15 @@ interface MemoryCampaignCreatureRecord {
 interface MemoryActionRequestOwner {
   campaignId: string;
   actorUserId: string;
-  kind: 'COMBAT_ACTION' | 'NARRATIVE_ACTION';
+  kind: 'COMBAT_ACTION' | 'NARRATIVE_ACTION' | 'ATTRIBUTE_IMPROVEMENT';
+}
+
+interface MemoryAttributeImprovementRequest {
+  sessionId: string;
+  actorUserId: string;
+  combatantId: string;
+  attributeCode: string;
+  state: AdventureState;
 }
 
 export interface CampaignCharacterAssignmentInput {
@@ -377,9 +388,9 @@ interface AdventureCombatantRecord {
   thirst: number;
   survivalDamageMinutes: number;
   experience: number;
+  advancementPoints: number;
   attributePoints: number;
   skillPoints: number;
-  advantagePoints: number;
 }
 
 interface AdventureRecord {
@@ -514,6 +525,9 @@ interface CampaignRosterRecord {
 export interface GameRepository {
   readonly storageMode: StorageMode;
   getDefaultRules(): Promise<GameRules>;
+  updateDefaultRuleAttributes(userId: string, attributes: unknown): Promise<GameRules>;
+  updateDefaultRuleSkills(userId: string, skills: unknown): Promise<GameRules>;
+  updateDefaultRuleConfiguration(userId: string, configuration: unknown): Promise<GameRules>;
   createCombatant(combatant: CombatantSheet, rules: GameRules, ownerId: string): Promise<CombatantSheet>;
   getCombatant(id: string, ownerId: string): Promise<CombatantSheet | undefined>;
   listAvailableCharacters(ownerId: string): Promise<CombatantSheet[]>;
@@ -596,6 +610,7 @@ export interface GameRepository {
   listGlobalCatalog(userId: string, category?: string): Promise<GlobalCatalogEntryView[]>;
   upsertGlobalCatalogEntry(userId: string, entry: GlobalCatalogEntryInput): Promise<GlobalCatalogEntryView>;
   removeGlobalCatalogEntry(userId: string, entryId: string): Promise<void>;
+  deleteProgressionCatalogEntry(userId: string, entryId: string): Promise<void>;
   getProgressionRules(campaignId: string, userId: string): Promise<ProgressionRules>;
   updateProgressionRules(campaignId: string, userId: string, rules: Partial<ProgressionRules>): Promise<ProgressionRules>;
   awardManualExperience(
@@ -606,6 +621,22 @@ export interface GameRepository {
     amount: number,
     reason: string,
     operationId: string,
+    requestId: string,
+  ): Promise<AdventureState>;
+  improveCharacterAttribute(
+    campaignId: string,
+    sessionId: string,
+    userId: string,
+    combatantId: string,
+    attributeCode: string,
+    requestId: string,
+  ): Promise<AdventureState>;
+  improveCharacterSkill(
+    campaignId: string,
+    sessionId: string,
+    userId: string,
+    combatantId: string,
+    skillCode: string,
     requestId: string,
   ): Promise<AdventureState>;
 }
@@ -660,6 +691,8 @@ export class MemoryGameRepository implements GameRepository {
     instanceId: string;
   }>();
   private readonly experienceAwards = new Map<string, ExperienceAwardRecord>();
+  private readonly attributeImprovementRequests = new Map<string, MemoryAttributeImprovementRequest>();
+  private readonly skillImprovementRequests = new Map<string, MemoryAttributeImprovementRequest>();
   private readonly campaignInvites = new Map<string, {
     view: CampaignInviteView;
     tokenHash: string;
@@ -677,7 +710,7 @@ export class MemoryGameRepository implements GameRepository {
     version: 1,
   };
 
-  constructor(private readonly rules: GameRules = defaultRules) {
+  constructor(private rules: GameRules = defaultRules) {
     for (const userId of (process.env.GLOBAL_ADMIN_USER_IDS ?? '').split(',').map((value) => value.trim()).filter(Boolean)) {
       this.globalAdministrators.set(userId, true);
     }
@@ -685,6 +718,69 @@ export class MemoryGameRepository implements GameRepository {
 
   async getDefaultRules(): Promise<GameRules> {
     return structuredClone(this.rules);
+  }
+
+  async updateDefaultRuleAttributes(userId: string, input: unknown): Promise<GameRules> {
+    if (!await this.isGlobalAdministrator(userId)) {
+      throw new CampaignAccessError('Acesso administrativo global exclusivo.', 403);
+    }
+
+    const attributes = parseRuleAttributes(input);
+    const existingCodes = new Set(this.rules.attributes.map((attribute) => attribute.code));
+    if ([...existingCodes].some((code) => !attributes.some((attribute) => attribute.code === code))) {
+      throw new RangeError('A remoção de atributos existentes não é permitida.');
+    }
+
+    const nextRules: GameRules = {
+      ...this.rules,
+      id: `${this.rules.id}-v${this.rules.version + 1}`,
+      slug: `${this.rules.slug}-v${this.rules.version + 1}`,
+      version: this.rules.version + 1,
+      attributes,
+    };
+    validateEditableRules(nextRules);
+    this.rules = nextRules;
+    return structuredClone(nextRules);
+  }
+
+  async updateDefaultRuleSkills(userId: string, input: unknown): Promise<GameRules> {
+    if (!await this.isGlobalAdministrator(userId)) {
+      throw new CampaignAccessError('Acesso administrativo global exclusivo.', 403);
+    }
+
+    const skills = parseRuleSkills(input);
+    const existingCodes = new Set(this.rules.skills.map((skill) => skill.code));
+    if ([...existingCodes].some((code) => !skills.some((skill) => skill.code === code))) {
+      throw new RangeError('A remoção de perícias existentes não é permitida.');
+    }
+
+    const nextRules: GameRules = {
+      ...this.rules,
+      id: `${this.rules.id}-v${this.rules.version + 1}`,
+      slug: `${this.rules.slug}-v${this.rules.version + 1}`,
+      version: this.rules.version + 1,
+      skills,
+    };
+    validateEditableRules(nextRules);
+    this.rules = nextRules;
+    return structuredClone(nextRules);
+  }
+
+  async updateDefaultRuleConfiguration(userId: string, input: unknown): Promise<GameRules> {
+    if (!await this.isGlobalAdministrator(userId)) {
+      throw new CampaignAccessError('Acesso administrativo global exclusivo.', 403);
+    }
+    const configuration = parseRuleConfiguration(input);
+    const nextRules: GameRules = {
+      ...this.rules,
+      id: `${this.rules.id}-v${this.rules.version + 1}`,
+      slug: `${this.rules.slug}-v${this.rules.version + 1}`,
+      version: this.rules.version + 1,
+      ...configuration,
+    };
+    validateEditableRules(nextRules);
+    this.rules = nextRules;
+    return structuredClone(nextRules);
   }
 
   async createCombatant(
@@ -853,6 +949,11 @@ export class MemoryGameRepository implements GameRepository {
     );
     const character =
       selectedCharacters.find((item) => item.id === input.characterId) ?? selectedCharacters[0];
+    const effectiveProgression = resolveMemoryCampaignProgression(
+      this.campaignProgressionRules.get(input.campaignId),
+      readMemoryGlobalProgressionRules(this.globalCatalog),
+    );
+    this.campaignProgressionRules.set(input.campaignId, structuredClone(effectiveProgression));
 
     const now = new Date().toISOString();
     const events = input.events.map((event) => createMemoryEvent(event, now));
@@ -902,7 +1003,7 @@ export class MemoryGameRepository implements GameRepository {
       }])),
       clock: { gameMinutes: 0, version: 1, updatedAt: now },
       survivalRules: structuredClone(this.campaignSurvivalRules.get(input.campaignId) ?? defaultSurvivalRules),
-      progressionRules: structuredClone(this.campaignProgressionRules.get(input.campaignId) ?? defaultProgressionRules),
+      progressionRules: structuredClone(effectiveProgression),
       economySettings: structuredClone(this.economySettings),
       economyRules: structuredClone(this.campaignEconomyRules.get(input.campaignId) ?? {}),
       carryLoads: {},
@@ -1679,12 +1780,16 @@ export class MemoryGameRepository implements GameRepository {
   ): Promise<GlobalCatalogEntryView> {
     if (!await this.isGlobalAdministrator(userId)) throw new CampaignAccessError('Acesso administrativo global exclusivo.', 403);
     const mechanics = validateGlobalCatalogEntry(entry);
-    const entries = this.globalCatalog.get(entry.category) ?? [];
-    const existing = entry.id ? entries.find((item) => item.id === entry.id) : undefined;
+    const existing = entry.id
+      ? [...this.globalCatalog.values()].flat().find((item) => item.id === entry.id)
+      : undefined;
+    if (entry.id && !existing) throw new CampaignAccessError('O conteúdo não foi encontrado.', 404);
+    const slug = entry.slug.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 80);
+    if (!slug || entry.name.trim().length < 2) throw new CampaignAccessError('Informe categoria, nome e identificador válidos.', 400);
     const saved: GlobalCatalogEntryView = {
       id: existing?.id ?? randomUUID(),
       category: entry.category,
-      slug: entry.slug,
+      slug,
       name: entry.name.trim().slice(0, 80),
       description: entry.description.trim().slice(0, 5000),
       payload: structuredClone(entry.payload),
@@ -1700,8 +1805,11 @@ export class MemoryGameRepository implements GameRepository {
         ? structuredClone(existing?.mechanics ?? pendingItemMechanics)
         : mechanics,
     };
+    for (const [category, entries] of this.globalCatalog) {
+      this.globalCatalog.set(category, entries.filter((item) => item.id !== saved.id));
+    }
     this.globalCatalog.set(entry.category, [
-      ...entries.filter((item) => item.id !== saved.id),
+      ...(this.globalCatalog.get(entry.category) ?? []),
       saved,
     ]);
     return structuredClone(saved);
@@ -1709,14 +1817,37 @@ export class MemoryGameRepository implements GameRepository {
 
   async removeGlobalCatalogEntry(userId: string, entryId: string): Promise<void> {
     if (!await this.isGlobalAdministrator(userId)) throw new CampaignAccessError('Acesso administrativo global exclusivo.', 403);
-    for (const [category, entries] of this.globalCatalog) {
-      this.globalCatalog.set(category, entries.filter((entry) => entry.id !== entryId));
+    if (![...this.globalCatalog.values()].flat().some((entry) => entry.id === entryId)) {
+      throw new CampaignAccessError('O conteúdo não foi encontrado.', 404);
     }
+    for (const [category, entries] of this.globalCatalog) {
+      this.globalCatalog.set(category, entries.map((entry) =>
+        entry.id === entryId ? { ...entry, isActive: false } : entry,
+      ));
+    }
+  }
+
+  async deleteProgressionCatalogEntry(userId: string, entryId: string): Promise<void> {
+    if (!await this.isGlobalAdministrator(userId)) throw new CampaignAccessError('Acesso administrativo global exclusivo.', 403);
+    for (const [category, entries] of this.globalCatalog) {
+      if (category !== 'EXP e progressão') continue;
+      if (!entries.some((entry) => entry.id === entryId)) continue;
+      this.globalCatalog.set(category, entries.filter((entry) => entry.id !== entryId));
+      return;
+    }
+    throw new CampaignAccessError('O registro de progressão não foi encontrado.', 404);
   }
 
   async getProgressionRules(campaignId: string, userId: string): Promise<ProgressionRules> {
     await this.requireMemoryMember(campaignId, userId);
-    return structuredClone(this.campaignProgressionRules.get(campaignId) ?? defaultProgressionRules);
+    const stored = this.campaignProgressionRules.get(campaignId);
+    if (stored) return structuredClone(stored);
+    const resolved = resolveMemoryCampaignProgression(
+      undefined,
+      readMemoryGlobalProgressionRules(this.globalCatalog),
+    );
+    this.campaignProgressionRules.set(campaignId, structuredClone(resolved));
+    return structuredClone(resolved);
   }
 
   async updateProgressionRules(campaignId: string, userId: string, rules: Partial<ProgressionRules>): Promise<ProgressionRules> {
@@ -1787,6 +1918,155 @@ export class MemoryGameRepository implements GameRepository {
     this.experienceAwards.set(originKey, award);
     this.adventures.set(sessionId, updatedAdventure);
     return structuredClone(updatedAdventure.state);
+  }
+
+  async improveCharacterAttribute(
+    campaignId: string,
+    sessionId: string,
+    userId: string,
+    combatantId: string,
+    attributeCode: string,
+    requestId: string,
+  ): Promise<AdventureState> {
+    validateRequestId(requestId);
+    const initial = this.adventures.get(sessionId);
+    if (!initial || initial.state.campaign.id !== campaignId) {
+      throw new CampaignAccessError('A aventura não foi encontrada nesta campanha.', 404);
+    }
+    await this.assertCanControlCampaignCharacter(sessionId, userId, combatantId);
+
+    const requestKey = actionRequestKey(campaignId, requestId);
+    const progressionLockKey = `progression:${campaignId}:${combatantId}`;
+    const previous = this.actionRequestLocks.get(progressionLockKey) ?? Promise.resolve();
+    let release!: () => void;
+    const lock = new Promise<void>((resolve) => { release = resolve; });
+    const tail = previous.then(() => lock);
+    this.actionRequestLocks.set(progressionLockKey, tail);
+    await previous;
+    try {
+      const saved = this.attributeImprovementRequests.get(requestKey);
+      if (saved) {
+        if (
+          saved.sessionId !== sessionId ||
+          saved.actorUserId !== userId ||
+          saved.combatantId !== combatantId ||
+          saved.attributeCode !== attributeCode
+        ) {
+          throw new CampaignAccessError('O requestId já foi usado em outra operação.', 409);
+        }
+        return structuredClone(saved.state);
+      }
+      if (
+        this.experienceAwards.has(experienceRequestKey(campaignId, requestId)) ||
+        this.survivalActionRequests.has(requestKey) ||
+        this.actionRequests.has(`${sessionId}:${requestId}`)
+      ) {
+        throw new CampaignAccessError('O requestId já foi usado em outra operação.', 409);
+      }
+
+      const current = this.adventures.get(sessionId);
+      if (!current || current.state.campaign.id !== campaignId) {
+        throw new CampaignAccessError('A aventura não foi encontrada nesta campanha.', 404);
+      }
+      const character = current.state.combatants.find((item) => item.id === combatantId);
+      if (!character) throw new CampaignAccessError('O personagem não foi encontrado nesta aventura.', 404);
+      const updatedCharacter = improveCharacterAttribute(
+        current.rules,
+        current.state.progressionRules ?? defaultProgressionRules,
+        character,
+        attributeCode,
+      );
+      const updated = structuredClone(current);
+      updated.state.combatants = updated.state.combatants.map((item) =>
+        item.id === combatantId ? structuredClone(updatedCharacter) : item);
+      if (updated.state.character.id === combatantId) {
+        updated.state.character = structuredClone(updatedCharacter);
+      }
+      this.combatants.set(combatantId, structuredClone(updatedCharacter));
+      this.adventures.set(sessionId, structuredClone(updated));
+      this.attributeImprovementRequests.set(requestKey, {
+        sessionId,
+        actorUserId: userId,
+        combatantId,
+        attributeCode,
+        state: structuredClone(updated.state),
+      });
+      this.actionRequests.set(`${sessionId}:${requestId}`, structuredClone(updated.state));
+      this.actionRequestOwners.set(`${sessionId}:${requestId}`, {
+        campaignId,
+        actorUserId: userId,
+        kind: 'ATTRIBUTE_IMPROVEMENT',
+      });
+      return structuredClone(updated.state);
+    } finally {
+      release();
+      if (this.actionRequestLocks.get(progressionLockKey) === tail) this.actionRequestLocks.delete(progressionLockKey);
+    }
+  }
+
+  async improveCharacterSkill(
+    campaignId: string,
+    sessionId: string,
+    userId: string,
+    combatantId: string,
+    skillCode: string,
+    requestId: string,
+  ): Promise<AdventureState> {
+    validateRequestId(requestId);
+    const initial = this.adventures.get(sessionId);
+    if (!initial || initial.state.campaign.id !== campaignId) {
+      throw new CampaignAccessError('A aventura não foi encontrada nesta campanha.', 404);
+    }
+    await this.assertCanControlCampaignCharacter(sessionId, userId, combatantId);
+    const requestKey = actionRequestKey(campaignId, requestId);
+    const progressionLockKey = `progression:${campaignId}:${combatantId}`;
+    const previous = this.actionRequestLocks.get(progressionLockKey) ?? Promise.resolve();
+    let release!: () => void;
+    const lock = new Promise<void>((resolve) => { release = resolve; });
+    const tail = previous.then(() => lock);
+    this.actionRequestLocks.set(progressionLockKey, tail);
+    await previous;
+    try {
+      const saved = this.skillImprovementRequests.get(requestKey);
+      if (saved) {
+        if (saved.sessionId !== sessionId || saved.actorUserId !== userId ||
+          saved.combatantId !== combatantId || saved.attributeCode !== skillCode) {
+          throw new CampaignAccessError('O requestId já foi usado em outra operação.', 409);
+        }
+        return structuredClone(saved.state);
+      }
+      const current = this.adventures.get(sessionId);
+      if (!current || current.state.campaign.id !== campaignId) {
+        throw new CampaignAccessError('A aventura não foi encontrada nesta campanha.', 404);
+      }
+      const character = current.state.combatants.find((item) => item.id === combatantId);
+      if (!character) throw new CampaignAccessError('O personagem não foi encontrado nesta aventura.', 404);
+      const updatedCharacter = improveCharacterSkill(
+        current.rules,
+        current.state.progressionRules ?? defaultProgressionRules,
+        character,
+        skillCode,
+      );
+      const updated = structuredClone(current);
+      updated.state.combatants = updated.state.combatants.map((item) =>
+        item.id === combatantId ? structuredClone(updatedCharacter) : item);
+      if (updated.state.character.id === combatantId) {
+        updated.state.character = structuredClone(updatedCharacter);
+      }
+      this.combatants.set(combatantId, structuredClone(updatedCharacter));
+      this.adventures.set(sessionId, structuredClone(updated));
+      this.skillImprovementRequests.set(requestKey, {
+        sessionId,
+        actorUserId: userId,
+        combatantId,
+        attributeCode: skillCode,
+        state: structuredClone(updated.state),
+      });
+      return structuredClone(updated.state);
+    } finally {
+      release();
+      if (this.actionRequestLocks.get(progressionLockKey) === tail) this.actionRequestLocks.delete(progressionLockKey);
+    }
   }
 
   async finishCombat(
@@ -1993,9 +2273,20 @@ export class MemoryGameRepository implements GameRepository {
       catalogCopyId: item.catalogCopyId,
       mechanics,
       availableQuantity: item.availableQuantity,
-      properties: item.properties,
+      properties: item.properties === undefined ? existing?.properties : item.properties,
       isActive: item.isActive,
     };
+    const oversizedStack = existing && [...this.adventures.values()].some(({ state }) =>
+      state.campaign.id === campaignId &&
+      Object.values(state.combatantInventories).some((inventory) =>
+        inventory.some((inventoryItem) =>
+          inventoryItem.catalogItemId === existing.id && inventoryItem.quantity > saved.maxStack,
+        ),
+      ),
+    );
+    if (oversizedStack) {
+      throw new CampaignAccessError('O novo limite de pilha é menor que uma quantidade já carregada.', 409);
+    }
     this.campaignItems.set(
       campaignId,
       item.id
@@ -2067,6 +2358,11 @@ export class MemoryGameRepository implements GameRepository {
     const item = (this.campaignItems.get(campaignId) ?? []).find((entry) => entry.id === itemId && entry.isActive);
     if (!item) throw new CampaignAccessError('O item não está disponível nesta campanha.', 404);
     if (quantity > item.maxStack) throw new CampaignAccessError(`O limite por pilha é ${item.maxStack}.`, 409);
+    const currentQuantity = adventure.state.combatantInventories[combatantId]
+      ?.find((entry) => entry.catalogItemId === itemId)?.quantity ?? 0;
+    if (quantity > currentQuantity) {
+      throw new CampaignAccessError('Aumentar a quantidade exige uma aquisição válida pelo estoque disponível.', 409);
+    }
     const nextAdventure = structuredClone(adventure);
     const inventory = nextAdventure.state.combatantInventories[combatantId] ?? [];
     const existing = inventory.find((entry) => entry.catalogItemId === itemId);
@@ -2808,6 +3104,8 @@ export class PrismaGameRepository implements GameRepository {
       ? await this.prisma.globalCatalogEntry.update({
           where: { id: entry.id },
           data: {
+            category: entry.category,
+            slug,
             name: entry.name.trim().slice(0, 80),
             description: entry.description.trim().slice(0, 5000),
             payload: jsonInput(entry.payload),
@@ -2873,6 +3171,18 @@ export class PrismaGameRepository implements GameRepository {
     });
   }
 
+  async deleteProgressionCatalogEntry(userId: string, entryId: string): Promise<void> {
+    if (!await this.isGlobalAdministrator(userId)) throw new CampaignAccessError('Acesso administrativo global exclusivo.', 403);
+    const entry = await this.prisma.globalCatalogEntry.findUnique({
+      where: { id: entryId },
+      select: { id: true, category: true },
+    });
+    if (!entry || entry.category !== 'EXP e progressão') {
+      throw new CampaignAccessError('O registro de progressão não foi encontrado.', 404);
+    }
+    await this.prisma.globalCatalogEntry.delete({ where: { id: entryId } });
+  }
+
   async getProgressionRules(campaignId: string, userId: string): Promise<ProgressionRules> {
     const participant = await this.prisma.campaignParticipant.findUnique({
       where: { campaignId_userId: { campaignId, userId } },
@@ -2882,9 +3192,8 @@ export class PrismaGameRepository implements GameRepository {
       where: { id: campaignId },
       select: { progressionRules: true },
     });
-    return normalizeProgressionRules(isRecord(campaign?.progressionRules)
-      ? campaign.progressionRules as unknown as Partial<ProgressionRules>
-      : null);
+    const global = await readPrismaGlobalProgressionRules(this.prisma);
+    return resolvePrismaCampaignProgression(campaign?.progressionRules, global);
   }
 
   async updateProgressionRules(campaignId: string, userId: string, rules: Partial<ProgressionRules>): Promise<ProgressionRules> {
@@ -2899,9 +3208,8 @@ export class PrismaGameRepository implements GameRepository {
       select: { progressionRulesVersion: true, progressionRules: true },
     });
     if (!campaign) throw new CampaignAccessError('A campanha não foi encontrada.', 404);
-    const current = normalizeProgressionRules(isRecord(campaign.progressionRules)
-      ? campaign.progressionRules as unknown as Partial<ProgressionRules>
-      : null);
+    const global = await readPrismaGlobalProgressionRules(this.prisma);
+    const current = resolvePrismaCampaignProgression(campaign.progressionRules, global);
     const next = normalizeProgressionRulesForUpdate({ ...current, ...rules });
     await this.prisma.campaign.update({
       where: { id: campaignId },
@@ -2967,9 +3275,8 @@ export class PrismaGameRepository implements GameRepository {
           select: { progressionRules: true },
         });
         if (!campaign) throw new CampaignAccessError('A campanha não foi encontrada.', 404);
-        const rules = normalizeProgressionRules(isRecord(campaign.progressionRules)
-          ? campaign.progressionRules as unknown as Partial<ProgressionRules>
-          : null);
+        const global = await readPrismaGlobalProgressionRules(transaction);
+        const rules = resolvePrismaCampaignProgression(campaign.progressionRules, global);
         if (!rules.enabled) throw new CampaignAccessError('A progressão está desativada nesta campanha.', 409);
         const characterExists = await transaction.combatant.findFirst({
           where: { id: combatantId, campaignId, kind: 'PLAYER' },
@@ -3000,9 +3307,9 @@ export class PrismaGameRepository implements GameRepository {
             id: true,
             level: true,
             experience: true,
+            advancementPoints: true,
             attributePoints: true,
             skillPoints: true,
-            advantagePoints: true,
           },
         });
         if (!character) throw new CampaignAccessError('O personagem não foi encontrado nesta campanha.', 404);
@@ -3012,9 +3319,7 @@ export class PrismaGameRepository implements GameRepository {
           data: {
             experience: progression.experience,
             level: progression.level,
-            attributePoints: progression.attributePoints,
-            skillPoints: progression.skillPoints,
-            advantagePoints: progression.advantagePoints,
+            advancementPoints: progression.advancementPoints,
           },
         });
         await transaction.gameAction.create({
@@ -3072,6 +3377,242 @@ export class PrismaGameRepository implements GameRepository {
       }
       return mapAdventureRecord(current, this.storageMode).state;
     }
+  }
+
+  async improveCharacterAttribute(
+    campaignId: string,
+    sessionId: string,
+    userId: string,
+    combatantId: string,
+    attributeCode: string,
+    requestId: string,
+  ): Promise<AdventureState> {
+    validateRequestId(requestId);
+    try {
+      return await this.prisma.$transaction(async (transaction: Prisma.TransactionClient) => {
+        await assertCanControlCampaignCharacterWithClient(
+          transaction,
+          sessionId,
+          userId,
+          combatantId,
+        );
+        const session = await transaction.adventureSession.findFirst({
+          where: { id: sessionId, campaignId },
+          select: { id: true },
+        });
+        if (!session) throw new CampaignAccessError('A aventura não pertence a esta campanha.', 404);
+
+        const findRequest = () => transaction.adventureActionRequest.findUnique({
+          where: { campaignId_requestId: { campaignId, requestId } },
+        });
+        const beforeLock = await findRequest();
+        if (beforeLock) {
+          return readAttributeImprovementReplay(
+            beforeLock,
+            sessionId,
+            userId,
+            combatantId,
+            attributeCode,
+          );
+        }
+
+        await transaction.$queryRaw<Array<{ id: string }>>`
+          SELECT "id" FROM "combatants"
+          WHERE "id" = ${combatantId} AND "campaignId" = ${campaignId} AND "kind" = 'PLAYER'
+          FOR UPDATE
+        `;
+
+        const afterLock = await findRequest();
+        if (afterLock) {
+          return readAttributeImprovementReplay(
+            afterLock,
+            sessionId,
+            userId,
+            combatantId,
+            attributeCode,
+          );
+        }
+
+        const record = await this.loadAdventure(sessionId, userId, transaction);
+        if (!record) throw new CampaignAccessError('A aventura não foi encontrada.', 404);
+        const mapped = mapAdventureRecord(record, this.storageMode);
+        const character = mapped.state.combatants.find((item) => item.id === combatantId);
+        if (!character) throw new CampaignAccessError('O personagem não foi encontrado nesta aventura.', 404);
+        const campaign = await transaction.campaign.findUnique({
+          where: { id: campaignId },
+          select: { progressionRules: true },
+        });
+        const global = await readPrismaGlobalProgressionRules(transaction);
+        const effectiveProgression = resolvePrismaCampaignProgression(
+          campaign?.progressionRules ?? null,
+          global,
+        );
+        const updatedCharacter = improveCharacterAttribute(
+          mapped.rules,
+          effectiveProgression,
+          character,
+          attributeCode,
+        );
+        const currentValue = character.attributes[attributeCode];
+        const attributeUpdate = await transaction.combatantAttribute.updateMany({
+          where: { combatantId, code: attributeCode, value: currentValue },
+          data: { value: updatedCharacter.attributes[attributeCode] },
+        });
+        if (attributeUpdate.count !== 1) {
+          throw new CampaignAccessError('A ficha mudou durante a evolução; tente novamente.', 409);
+        }
+        const characterUpdate = await transaction.combatant.updateMany({
+          where: {
+            id: combatantId,
+            campaignId,
+            kind: 'PLAYER',
+            advancementPoints: character.advancementPoints ??
+              ((character.attributePoints ?? 0) + (character.skillPoints ?? 0)),
+            level: character.level,
+          },
+          data: {
+            advancementPoints: { decrement: 1 },
+            maxHp: updatedCharacter.maxHp,
+          },
+        });
+        if (characterUpdate.count !== 1) {
+          throw new CampaignAccessError('Os pontos de atributo mudaram; tente novamente.', 409);
+        }
+        await transaction.gameAction.create({
+          data: {
+            campaignId,
+            combatantId,
+            kind: 'ATTRIBUTE_IMPROVEMENT',
+            rulesetVersion: 1,
+            payload: jsonInput({
+              attributeCode,
+              previousValue: currentValue,
+              newValue: updatedCharacter.attributes[attributeCode],
+              level: character.level,
+            }),
+          },
+        });
+        const updatedRecord = await this.loadAdventure(sessionId, userId, transaction);
+        if (!updatedRecord) throw new CampaignAccessError('A aventura não foi encontrada.', 404);
+        const state = mapAdventureRecord(updatedRecord, this.storageMode).state;
+        await transaction.adventureActionRequest.create({
+          data: {
+            id: randomUUID(),
+            campaignId,
+            adventureId: sessionId,
+            requestId,
+            actorUserId: userId,
+            kind: 'ATTRIBUTE_IMPROVEMENT',
+            result: jsonInput({
+              replayVersion: 1,
+              combatantId,
+              attributeCode,
+              state,
+            }),
+          },
+        });
+        return state;
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
+    } catch (error) {
+      if (!isPrismaUniqueConstraintError(error)) throw error;
+      await assertCanControlCampaignCharacterWithClient(
+        this.prisma,
+        sessionId,
+        userId,
+        combatantId,
+      );
+      const existing = await this.prisma.adventureActionRequest.findUnique({
+        where: { campaignId_requestId: { campaignId, requestId } },
+      });
+      if (!existing) throw error;
+      return readAttributeImprovementReplay(
+        existing,
+        sessionId,
+        userId,
+        combatantId,
+        attributeCode,
+      );
+    }
+  }
+
+  async improveCharacterSkill(
+    campaignId: string,
+    sessionId: string,
+    userId: string,
+    combatantId: string,
+    skillCode: string,
+    requestId: string,
+  ): Promise<AdventureState> {
+    validateRequestId(requestId);
+    return this.prisma.$transaction(async (transaction: Prisma.TransactionClient) => {
+      await assertCanControlCampaignCharacterWithClient(transaction, sessionId, userId, combatantId);
+      const session = await transaction.adventureSession.findFirst({
+        where: { id: sessionId, campaignId },
+        select: { id: true },
+      });
+      if (!session) throw new CampaignAccessError('A aventura não pertence a esta campanha.', 404);
+      const existing = await transaction.adventureActionRequest.findUnique({
+        where: { campaignId_requestId: { campaignId, requestId } },
+      });
+      if (existing) return readSkillImprovementReplay(existing, sessionId, userId, combatantId, skillCode);
+      await transaction.$queryRaw<Array<{ id: string }>>`
+        SELECT "id" FROM "combatants"
+        WHERE "id" = ${combatantId} AND "campaignId" = ${campaignId} AND "kind" = 'PLAYER'
+        FOR UPDATE
+      `;
+      const replayAfterLock = await transaction.adventureActionRequest.findUnique({
+        where: { campaignId_requestId: { campaignId, requestId } },
+      });
+      if (replayAfterLock) {
+        return readSkillImprovementReplay(replayAfterLock, sessionId, userId, combatantId, skillCode);
+      }
+      const record = await this.loadAdventure(sessionId, userId, transaction);
+      if (!record) throw new CampaignAccessError('A aventura não foi encontrada.', 404);
+      const mapped = mapAdventureRecord(record, this.storageMode);
+      const character = mapped.state.combatants.find((item) => item.id === combatantId);
+      if (!character) throw new CampaignAccessError('O personagem não foi encontrado nesta aventura.', 404);
+      const campaign = await transaction.campaign.findUnique({
+        where: { id: campaignId },
+        select: { progressionRules: true },
+      });
+      const global = await readPrismaGlobalProgressionRules(transaction);
+      const effectiveProgression = resolvePrismaCampaignProgression(campaign?.progressionRules ?? null, global);
+      const updatedCharacter = improveCharacterSkill(mapped.rules, effectiveProgression, character, skillCode);
+      const cost = (character.advancementPoints ??
+        ((character.attributePoints ?? 0) + (character.skillPoints ?? 0))) -
+        (updatedCharacter.advancementPoints ?? 0);
+      const skillUpdate = await transaction.combatantSkill.updateMany({
+        where: { combatantId, code: skillCode, rank: character.skills[skillCode] ?? 0 },
+        data: { rank: updatedCharacter.skills[skillCode] },
+      });
+      if (skillUpdate.count !== 1) throw new CampaignAccessError('A perícia mudou durante a evolução; tente novamente.', 409);
+      const characterUpdate = await transaction.combatant.updateMany({
+        where: {
+          id: combatantId,
+          campaignId,
+          kind: 'PLAYER',
+          advancementPoints: character.advancementPoints ??
+            ((character.attributePoints ?? 0) + (character.skillPoints ?? 0)),
+        },
+        data: { advancementPoints: { decrement: cost } },
+      });
+      if (characterUpdate.count !== 1) throw new CampaignAccessError('Os pontos de perícia mudaram; tente novamente.', 409);
+      const updatedRecord = await this.loadAdventure(sessionId, userId, transaction);
+      if (!updatedRecord) throw new CampaignAccessError('A aventura não foi encontrada.', 404);
+      const state = mapAdventureRecord(updatedRecord, this.storageMode).state;
+      await transaction.adventureActionRequest.create({
+        data: {
+          id: randomUUID(),
+          campaignId,
+          adventureId: sessionId,
+          requestId,
+          actorUserId: userId,
+          kind: 'SKILL_IMPROVEMENT',
+          result: jsonInput({ replayVersion: 1, combatantId, skillCode, state }),
+        },
+      });
+      return state;
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
   }
 
   async finishCombat(
@@ -3161,9 +3702,8 @@ export class PrismaGameRepository implements GameRepository {
         select: { progressionRules: true },
       });
       if (!campaign) throw new CampaignAccessError('A campanha não foi encontrada.', 404);
-      const rules = normalizeProgressionRules(isRecord(campaign.progressionRules)
-        ? campaign.progressionRules as unknown as Partial<ProgressionRules>
-        : null);
+      const global = await readPrismaGlobalProgressionRules(transaction);
+      const rules = resolvePrismaCampaignProgression(campaign.progressionRules, global);
       const participantIds = eligibleCombatantIds(combat);
       const persistedParticipants = [...new Set(participantIds)].sort();
       if (rules.enabled && rules.combatExperience && persistedParticipants.length > 0) {
@@ -3177,9 +3717,9 @@ export class PrismaGameRepository implements GameRepository {
             id: true,
             level: true,
             experience: true,
+            advancementPoints: true,
             attributePoints: true,
             skillPoints: true,
-            advantagePoints: true,
           },
           orderBy: { id: 'asc' },
         });
@@ -3228,9 +3768,9 @@ export class PrismaGameRepository implements GameRepository {
               id: true,
               level: true,
               experience: true,
+              advancementPoints: true,
               attributePoints: true,
               skillPoints: true,
-              advantagePoints: true,
             },
           });
           if (!currentCharacter) throw new CampaignAccessError('O personagem participante não foi encontrado.', 404);
@@ -3240,9 +3780,7 @@ export class PrismaGameRepository implements GameRepository {
             data: {
               experience: progression.experience,
               level: progression.level,
-              attributePoints: progression.attributePoints,
-              skillPoints: progression.skillPoints,
-              advantagePoints: progression.advantagePoints,
+              advancementPoints: progression.advancementPoints,
             },
           });
         }
@@ -3458,9 +3996,27 @@ export class PrismaGameRepository implements GameRepository {
       if (!item) throw new CampaignAccessError('O item n?o est? dispon?vel nesta campanha.', 404);
       if (quantity > item.maxStack) throw new CampaignAccessError(`O limite por pilha é ${item.maxStack}.`, 409);
       const existing = await transaction.adventureInventoryItem.findFirst({ where: { combatantId, catalogItemId: itemId } });
-      if (quantity === 0) await transaction.adventureInventoryItem.deleteMany({ where: { combatantId, catalogItemId: itemId } });
-      else if (existing) await transaction.adventureInventoryItem.update({ where: { id: existing.id }, data: { quantity, state, name: item.name, weightGrams: item.weightGrams, liquidDensityGramsPerLiter: item.liquidDensityGramsPerLiter } });
-      else await transaction.adventureInventoryItem.create({ data: { combatantId, catalogItemId: itemId, name: item.name, quantity, state, weightGrams: item.weightGrams, liquidDensityGramsPerLiter: item.liquidDensityGramsPerLiter } });
+      if (quantity > (existing?.quantity ?? 0)) {
+        throw new CampaignAccessError('Aumentar a quantidade exige uma aquisição válida pelo estoque disponível.', 409);
+      }
+      if (quantity === 0 && existing) {
+        const deleted = await transaction.adventureInventoryItem.deleteMany({
+          where: { id: existing.id, quantity: existing.quantity },
+        });
+        if (deleted.count !== 1) {
+          throw new CampaignAccessError('O inventário mudou durante a atualização; tente novamente.', 409);
+        }
+      } else if (quantity > 0 && existing) {
+        const updated = await transaction.adventureInventoryItem.updateMany({
+          where: { id: existing.id, quantity: existing.quantity },
+          data: { quantity, state, name: item.name, weightGrams: item.weightGrams, liquidDensityGramsPerLiter: item.liquidDensityGramsPerLiter },
+        });
+        if (updated.count !== 1) {
+          throw new CampaignAccessError('O inventário mudou durante a atualização; tente novamente.', 409);
+        }
+      } else if (quantity > 0) {
+        throw new CampaignAccessError('Aumentar a quantidade exige uma aquisição válida pelo estoque disponível.', 409);
+      }
       await transaction.itemMovement.create({ data: { campaignId, itemId, combatantId, quantity, operation: quantity === 0 ? 'REMOVE' : 'SET', reason, actorUserId: userId } });
       const record = await this.loadAdventure(sessionId, userId, transaction);
       if (!record) throw new CampaignAccessError('A aventura n?o foi encontrada.', 404);
@@ -4248,6 +4804,381 @@ export class PrismaGameRepository implements GameRepository {
     return rules;
   }
 
+  async updateDefaultRuleAttributes(userId: string, input: unknown): Promise<GameRules> {
+    if (!await this.isGlobalAdministrator(userId)) {
+      throw new CampaignAccessError('Acesso administrativo global exclusivo.', 403);
+    }
+
+    const attributes = parseRuleAttributes(input);
+    return this.prisma.$transaction(async (transaction: Prisma.TransactionClient) => {
+      const current: EditableRuleSetRecord | null = await transaction.ruleSet.findFirst({
+        where: { isDefault: true },
+        orderBy: [{ version: 'desc' }, { createdAt: 'desc' }],
+        include: {
+          attributes: true,
+          skills: true,
+          difficulties: true,
+          weapons: true,
+        },
+      });
+      if (!current) throw new MissingDefaultRulesError();
+
+      const activeCodes = new Set(current.attributes
+        .filter((attribute) => attribute.isActive)
+        .map((attribute) => attribute.code));
+      if ([...activeCodes].some((code) => !attributes.some((attribute) => attribute.code === code))) {
+        throw new RangeError('A remoção de atributos existentes não é permitida.');
+      }
+
+      const currentRules = mapRuleSet({
+        ...current,
+        attributes: current.attributes.filter((attribute) => attribute.isActive),
+        skills: current.skills.filter((skill) => skill.isActive),
+        difficulties: current.difficulties.filter((difficulty) => difficulty.isActive),
+        weapons: current.weapons.filter((weapon) => weapon.isActive),
+      });
+      const nextRules: GameRules = {
+        ...currentRules,
+        id: `${current.id}-v${current.version + 1}`,
+        slug: `${current.slug}-v${current.version + 1}`,
+        version: current.version + 1,
+        attributes,
+      };
+      validateEditableRules(nextRules);
+
+      const changesByCode = new Map(attributes.map((attribute) => [attribute.code, attribute]));
+      await transaction.ruleSet.update({
+        where: { id: current.id },
+        data: { isDefault: false },
+      });
+      const created = await transaction.ruleSet.create({
+        data: {
+          slug: nextRules.slug,
+          name: current.name,
+          version: nextRules.version,
+          isDefault: true,
+          creationAttributePoints: current.creationAttributePoints,
+          creationSkillPoints: current.creationSkillPoints,
+          startingLevel: current.startingLevel,
+          hpBase: current.hpBase,
+          hpPerAttribute: current.hpPerAttribute,
+          hpPerLevel: current.hpPerLevel,
+          hpAttributeCode: current.hpAttributeCode,
+          defenseBase: current.defenseBase,
+          defenseAttributeCode: current.defenseAttributeCode,
+          initiativeAttributeCode: current.initiativeAttributeCode,
+          initiativeSkillCode: current.initiativeSkillCode,
+          criticalMargin: current.criticalMargin,
+          attributes: {
+            create: [
+              ...current.attributes.map((attribute) => ({
+                code: attribute.code,
+                name: changesByCode.get(attribute.code)?.name ?? attribute.name,
+                description: changesByCode.get(attribute.code)?.description ?? attribute.description,
+                minValue: changesByCode.get(attribute.code)?.minValue ?? attribute.minValue,
+                maxValue: changesByCode.get(attribute.code)?.maxValue ?? attribute.maxValue,
+                maxAtCreation: changesByCode.get(attribute.code)?.maxAtCreation ?? attribute.maxAtCreation,
+                sortOrder: changesByCode.get(attribute.code)?.sortOrder ?? attribute.sortOrder,
+                isActive: attribute.isActive,
+              })),
+              ...attributes
+                .filter((attribute) => !current.attributes.some((existing) => existing.code === attribute.code))
+                .map((attribute) => ({ ...attribute, isActive: true })),
+            ],
+          },
+          skills: {
+            create: current.skills.map((skill) => ({
+              code: skill.code,
+              name: skill.name,
+              description: skill.description,
+              defaultAttributeCode: skill.defaultAttributeCode,
+              minRank: skill.minRank,
+              maxRank: skill.maxRank,
+              maxAtCreation: skill.maxAtCreation,
+              sortOrder: skill.sortOrder,
+              isActive: skill.isActive,
+            })),
+          },
+          difficulties: {
+            create: current.difficulties.map((difficulty) => ({
+              code: difficulty.code,
+              name: difficulty.name,
+              targetNumber: difficulty.targetNumber,
+              sortOrder: difficulty.sortOrder,
+              isActive: difficulty.isActive,
+            })),
+          },
+          weapons: {
+            create: current.weapons.map((weapon) => ({
+              code: weapon.code,
+              name: weapon.name,
+              attackStyle: weapon.attackStyle,
+              attackAttributeCode: weapon.attackAttributeCode,
+              attackSkillCode: weapon.attackSkillCode,
+              rangeBand: weapon.rangeBand,
+              damageDice: weapon.damageDice,
+              damageDieSides: weapon.damageDieSides,
+              sortOrder: weapon.sortOrder,
+              isActive: weapon.isActive,
+            })),
+          },
+        },
+      });
+      const saved = await transaction.ruleSet.findUnique({
+        where: { id: created.id },
+        include: {
+          attributes: { where: { isActive: true }, orderBy: { sortOrder: 'asc' } },
+          skills: { where: { isActive: true }, orderBy: { sortOrder: 'asc' } },
+          difficulties: { where: { isActive: true }, orderBy: { sortOrder: 'asc' } },
+          weapons: { where: { isActive: true }, orderBy: { sortOrder: 'asc' } },
+        },
+      });
+      if (!saved) throw new Error('O novo conjunto de regras não pôde ser recuperado.');
+      return mapRuleSet(saved);
+    });
+  }
+
+  async updateDefaultRuleSkills(userId: string, input: unknown): Promise<GameRules> {
+    if (!await this.isGlobalAdministrator(userId)) {
+      throw new CampaignAccessError('Acesso administrativo global exclusivo.', 403);
+    }
+
+    const skills = parseRuleSkills(input);
+    return this.prisma.$transaction(async (transaction: Prisma.TransactionClient) => {
+      const current: EditableRuleSetRecord | null = await transaction.ruleSet.findFirst({
+        where: { isDefault: true },
+        orderBy: [{ version: 'desc' }, { createdAt: 'desc' }],
+        include: {
+          attributes: true,
+          skills: true,
+          difficulties: true,
+          weapons: true,
+        },
+      });
+      if (!current) throw new MissingDefaultRulesError();
+
+      const activeCodes = new Set(current.skills
+        .filter((skill) => skill.isActive)
+        .map((skill) => skill.code));
+      if ([...activeCodes].some((code) => !skills.some((skill) => skill.code === code))) {
+        throw new RangeError('A remoção de perícias existentes não é permitida.');
+      }
+
+      const currentRules = mapRuleSet({
+        ...current,
+        attributes: current.attributes.filter((attribute) => attribute.isActive),
+        skills: current.skills.filter((skill) => skill.isActive),
+        difficulties: current.difficulties.filter((difficulty) => difficulty.isActive),
+        weapons: current.weapons.filter((weapon) => weapon.isActive),
+      });
+      const nextRules: GameRules = {
+        ...currentRules,
+        id: `${current.id}-v${current.version + 1}`,
+        slug: `${current.slug}-v${current.version + 1}`,
+        version: current.version + 1,
+        skills,
+      };
+      validateEditableRules(nextRules);
+
+      const changesByCode = new Map(skills.map((skill) => [skill.code, skill]));
+      await transaction.ruleSet.update({
+        where: { id: current.id },
+        data: { isDefault: false },
+      });
+      const created = await transaction.ruleSet.create({
+        data: {
+          slug: nextRules.slug,
+          name: current.name,
+          version: nextRules.version,
+          isDefault: true,
+          creationAttributePoints: current.creationAttributePoints,
+          creationSkillPoints: current.creationSkillPoints,
+          startingLevel: current.startingLevel,
+          hpBase: current.hpBase,
+          hpPerAttribute: current.hpPerAttribute,
+          hpPerLevel: current.hpPerLevel,
+          hpAttributeCode: current.hpAttributeCode,
+          defenseBase: current.defenseBase,
+          defenseAttributeCode: current.defenseAttributeCode,
+          initiativeAttributeCode: current.initiativeAttributeCode,
+          initiativeSkillCode: current.initiativeSkillCode,
+          criticalMargin: current.criticalMargin,
+          attributes: {
+            create: current.attributes.map((attribute) => ({
+              code: attribute.code,
+              name: attribute.name,
+              description: attribute.description,
+              minValue: attribute.minValue,
+              maxValue: attribute.maxValue,
+              maxAtCreation: attribute.maxAtCreation,
+              sortOrder: attribute.sortOrder,
+              isActive: attribute.isActive,
+            })),
+          },
+          skills: {
+            create: [
+              ...current.skills.map((skill) => ({
+                code: skill.code,
+                name: changesByCode.get(skill.code)?.name ?? skill.name,
+                description: changesByCode.get(skill.code)?.description ?? skill.description,
+                defaultAttributeCode: changesByCode.get(skill.code)?.defaultAttributeCode ?? skill.defaultAttributeCode,
+                minRank: changesByCode.get(skill.code)?.minRank ?? skill.minRank,
+                maxRank: changesByCode.get(skill.code)?.maxRank ?? skill.maxRank,
+                maxAtCreation: changesByCode.get(skill.code)?.maxAtCreation ?? skill.maxAtCreation,
+                sortOrder: changesByCode.get(skill.code)?.sortOrder ?? skill.sortOrder,
+                isActive: skill.isActive,
+              })),
+              ...skills
+                .filter((skill) => !current.skills.some((existing) => existing.code === skill.code))
+                .map((skill) => ({ ...skill, isActive: true })),
+            ],
+          },
+          difficulties: {
+            create: current.difficulties.map((difficulty) => ({
+              code: difficulty.code,
+              name: difficulty.name,
+              targetNumber: difficulty.targetNumber,
+              sortOrder: difficulty.sortOrder,
+              isActive: difficulty.isActive,
+            })),
+          },
+          weapons: {
+            create: current.weapons.map((weapon) => ({
+              code: weapon.code,
+              name: weapon.name,
+              attackStyle: weapon.attackStyle,
+              attackAttributeCode: weapon.attackAttributeCode,
+              attackSkillCode: weapon.attackSkillCode,
+              rangeBand: weapon.rangeBand,
+              damageDice: weapon.damageDice,
+              damageDieSides: weapon.damageDieSides,
+              sortOrder: weapon.sortOrder,
+              isActive: weapon.isActive,
+            })),
+          },
+        },
+      });
+      const saved = await transaction.ruleSet.findUnique({
+        where: { id: created.id },
+        include: {
+          attributes: { where: { isActive: true }, orderBy: { sortOrder: 'asc' } },
+          skills: { where: { isActive: true }, orderBy: { sortOrder: 'asc' } },
+          difficulties: { where: { isActive: true }, orderBy: { sortOrder: 'asc' } },
+          weapons: { where: { isActive: true }, orderBy: { sortOrder: 'asc' } },
+        },
+      });
+      if (!saved) throw new Error('O novo conjunto de regras não pôde ser recuperado.');
+      return mapRuleSet(saved);
+    });
+  }
+
+  async updateDefaultRuleConfiguration(userId: string, input: unknown): Promise<GameRules> {
+    if (!await this.isGlobalAdministrator(userId)) {
+      throw new CampaignAccessError('Acesso administrativo global exclusivo.', 403);
+    }
+    const configuration = parseRuleConfiguration(input);
+    return this.prisma.$transaction(async (transaction: Prisma.TransactionClient) => {
+      const current: EditableRuleSetRecord | null = await transaction.ruleSet.findFirst({
+        where: { isDefault: true },
+        orderBy: [{ version: 'desc' }, { createdAt: 'desc' }],
+        include: {
+          attributes: true,
+          skills: true,
+          difficulties: true,
+          weapons: true,
+        },
+      });
+      if (!current) throw new MissingDefaultRulesError();
+      const currentRules = mapRuleSet({
+        ...current,
+        attributes: current.attributes.filter((attribute) => attribute.isActive),
+        skills: current.skills.filter((skill) => skill.isActive),
+        difficulties: current.difficulties.filter((difficulty) => difficulty.isActive),
+        weapons: current.weapons.filter((weapon) => weapon.isActive),
+      });
+      const nextRules: GameRules = {
+        ...currentRules,
+        id: `${current.id}-v${current.version + 1}`,
+        slug: `${current.slug}-v${current.version + 1}`,
+        version: current.version + 1,
+        ...configuration,
+      };
+      validateEditableRules(nextRules);
+      await transaction.ruleSet.update({
+        where: { id: current.id },
+        data: { isDefault: false },
+      });
+      const created = await transaction.ruleSet.create({
+        data: {
+          slug: nextRules.slug,
+          name: current.name,
+          version: nextRules.version,
+          isDefault: true,
+          ...configuration,
+          attributes: {
+            create: current.attributes.map((attribute) => ({
+              code: attribute.code,
+              name: attribute.name,
+              description: attribute.description,
+              minValue: attribute.minValue,
+              maxValue: attribute.maxValue,
+              maxAtCreation: attribute.maxAtCreation,
+              sortOrder: attribute.sortOrder,
+              isActive: attribute.isActive,
+            })),
+          },
+          skills: {
+            create: current.skills.map((skill) => ({
+              code: skill.code,
+              name: skill.name,
+              description: skill.description,
+              defaultAttributeCode: skill.defaultAttributeCode,
+              minRank: skill.minRank,
+              maxRank: skill.maxRank,
+              maxAtCreation: skill.maxAtCreation,
+              sortOrder: skill.sortOrder,
+              isActive: skill.isActive,
+            })),
+          },
+          difficulties: {
+            create: current.difficulties.map((difficulty) => ({
+              code: difficulty.code,
+              name: difficulty.name,
+              targetNumber: difficulty.targetNumber,
+              sortOrder: difficulty.sortOrder,
+              isActive: difficulty.isActive,
+            })),
+          },
+          weapons: {
+            create: current.weapons.map((weapon) => ({
+              code: weapon.code,
+              name: weapon.name,
+              attackStyle: weapon.attackStyle,
+              attackAttributeCode: weapon.attackAttributeCode,
+              attackSkillCode: weapon.attackSkillCode,
+              rangeBand: weapon.rangeBand,
+              damageDice: weapon.damageDice,
+              damageDieSides: weapon.damageDieSides,
+              sortOrder: weapon.sortOrder,
+              isActive: weapon.isActive,
+            })),
+          },
+        },
+      });
+      const saved = await transaction.ruleSet.findUnique({
+        where: { id: created.id },
+        include: {
+          attributes: { where: { isActive: true }, orderBy: { sortOrder: 'asc' } },
+          skills: { where: { isActive: true }, orderBy: { sortOrder: 'asc' } },
+          difficulties: { where: { isActive: true }, orderBy: { sortOrder: 'asc' } },
+          weapons: { where: { isActive: true }, orderBy: { sortOrder: 'asc' } },
+        },
+      });
+      if (!saved) throw new Error('O novo conjunto de regras não pôde ser recuperado.');
+      return mapRuleSet(saved);
+    });
+  }
+
   async createCombatant(
     combatant: CombatantSheet,
     rules: GameRules,
@@ -4561,6 +5492,7 @@ export class PrismaGameRepository implements GameRepository {
 
   async createAdventure(input: CreateAdventureInput): Promise<AdventureRepositoryResult> {
     return this.prisma.$transaction(async (transaction: Prisma.TransactionClient) => {
+      const globalProgression = await readPrismaGlobalProgressionRules(transaction);
       const characterIds = input.characterIds?.length ? input.characterIds : [input.characterId];
       if (
         new Set(characterIds).size !== characterIds.length ||
@@ -4604,6 +5536,7 @@ export class PrismaGameRepository implements GameRepository {
           name: input.campaignName,
           ruleSetId: input.rules.id,
           ownerId: input.ownerId,
+          progressionRules: jsonInput(globalProgression),
         },
       });
       await transaction.campaignParticipant.create({
@@ -5814,6 +6747,17 @@ interface RuleSetRecord {
   }>;
 }
 
+type EditableRuleSetRecord = Omit<
+  RuleSetRecord,
+  'attributes' | 'skills' | 'difficulties' | 'weapons'
+> & {
+  createdAt: Date;
+  attributes: Array<RuleSetRecord['attributes'][number] & { isActive: boolean }>;
+  skills: Array<RuleSetRecord['skills'][number] & { isActive: boolean }>;
+  difficulties: Array<RuleSetRecord['difficulties'][number] & { isActive: boolean }>;
+  weapons: Array<RuleSetRecord['weapons'][number] & { isActive: boolean }>;
+};
+
 function mapCampaignParticipant(record: {
   id: string;
   userId: string;
@@ -5933,9 +6877,9 @@ function mapCombatant(record: {
   hunger?: number;
   thirst?: number;
   experience?: number;
+  advancementPoints?: number;
   attributePoints?: number;
   skillPoints?: number;
-  advantagePoints?: number;
   attributes: Array<{ code: string; value: number }>;
   skills: Array<{ code: string; rank: number }>;
 }, rules: GameRules): CombatantSheet {
@@ -5964,9 +6908,10 @@ function mapCombatant(record: {
     hunger: record.hunger ?? 100,
     thirst: record.thirst ?? 100,
     experience: record.experience ?? 0,
-    attributePoints: record.attributePoints ?? 0,
-    skillPoints: record.skillPoints ?? 0,
-    advantagePoints: record.advantagePoints ?? 0,
+    advancementPoints: record.advancementPoints ??
+      ((record.attributePoints ?? 0) + (record.skillPoints ?? 0)),
+    attributePoints: record.attributePoints,
+    skillPoints: record.skillPoints,
     defense: derived.defense,
     attributes,
     skills,
@@ -6135,9 +7080,8 @@ function assertAdventureCreatureInput(
     input.snapshot.sheet.defense !== input.sheet.defense ||
     input.sheet.currentHp !== input.sheet.maxHp ||
     input.snapshot.sheet.experience !== (input.sheet.experience ?? 0) ||
-    input.snapshot.sheet.attributePoints !== (input.sheet.attributePoints ?? 0) ||
-    input.snapshot.sheet.skillPoints !== (input.sheet.skillPoints ?? 0) ||
-    input.snapshot.sheet.advantagePoints !== (input.sheet.advantagePoints ?? 0) ||
+    input.snapshot.sheet.advancementPoints !== (input.sheet.advancementPoints ??
+      ((input.sheet.attributePoints ?? 0) + (input.sheet.skillPoints ?? 0))) ||
     !sameNumberMap(input.snapshot.sheet.attributes, input.sheet.attributes) ||
     !sameNumberMap(input.snapshot.sheet.skills, input.sheet.skills)
   ) {
@@ -6179,9 +7123,7 @@ async function createAdventureCombatant(
       armorBonus: input.sheet.armorBonus,
       shieldBonus: input.sheet.shieldBonus,
       experience: input.snapshot.sheet.experience,
-      attributePoints: input.snapshot.sheet.attributePoints,
-      skillPoints: input.snapshot.sheet.skillPoints,
-      advantagePoints: input.snapshot.sheet.advantagePoints,
+      advancementPoints: input.snapshot.sheet.advancementPoints,
       ruleSetId,
       campaignId,
       attributes: {
@@ -6456,9 +7398,8 @@ function makeCreatureCombatantInput(
     maxHp: snapshot.sheet.maxHp,
     defense: snapshot.sheet.defense,
     experience: snapshot.sheet.experience,
-    attributePoints: snapshot.sheet.attributePoints,
-    skillPoints: snapshot.sheet.skillPoints,
-    advantagePoints: snapshot.sheet.advantagePoints,
+    advancementPoints: snapshot.sheet.advancementPoints ??
+      ((snapshot.sheet.attributePoints ?? 0) + (snapshot.sheet.skillPoints ?? 0)),
   };
   return {
     sheet,
@@ -6784,6 +7725,88 @@ function jsonInput(value: unknown): Prisma.InputJsonValue {
   return JSON.parse(serialized) as Prisma.InputJsonValue;
 }
 
+function readMemoryGlobalProgressionRules(
+  catalog: Map<string, GlobalCatalogEntryView[]>,
+): ProgressionRules {
+  const entries = catalog.get('EXP e progressão') ?? [];
+  const thresholdEntry = entries.find((entry) => entry.isActive && entry.slug === 'limites-exp-acumulados');
+  const limits = entries
+    .filter((entry) => entry.isActive && entry.slug !== 'limites-exp-acumulados')
+    .map((entry) => entry.payload)
+    .filter((payload): payload is Record<string, unknown> =>
+      isRecord(payload) &&
+      typeof payload.levelFrom === 'number' &&
+      typeof payload.levelTo === 'number' &&
+      typeof payload.limit === 'number')
+    .map((payload) => ({
+      levelFrom: payload.levelFrom as number,
+      levelTo: payload.levelTo as number,
+      limit: payload.limit as number,
+      pointsPerLevel: typeof payload.pointsPerLevel === 'number' ? payload.pointsPerLevel as number : 1,
+      skillPurchaseCost: typeof payload.skillPurchaseCost === 'number' ? payload.skillPurchaseCost as number : 1,
+    }));
+  const thresholds = isRecord(thresholdEntry?.payload) && Array.isArray(thresholdEntry.payload.experienceThresholds)
+    ? thresholdEntry.payload.experienceThresholds as number[]
+    : undefined;
+  return normalizeProgressionRules({
+    ...(thresholds ? { experienceThresholds: thresholds } : {}),
+    ...(limits.length > 0 ? { attributeLimits: limits } : {}),
+  });
+}
+
+function resolveMemoryCampaignProgression(
+  campaignRules: ProgressionRules | null | undefined,
+  globalRules: ProgressionRules,
+): ProgressionRules {
+  return normalizeProgressionRules(campaignRules ? structuredClone(campaignRules) : globalRules);
+}
+
+function resolvePrismaCampaignProgression(
+  campaignRules: Prisma.JsonValue | null,
+  globalRules: ProgressionRules,
+): ProgressionRules {
+  return normalizeProgressionRules(isRecord(campaignRules)
+    ? campaignRules as unknown as Partial<ProgressionRules>
+    : globalRules);
+}
+
+async function readPrismaGlobalProgressionRules(
+  prisma: PrismaClient | Prisma.TransactionClient,
+): Promise<ProgressionRules> {
+  const catalogClient = (prisma as unknown as {
+    globalCatalogEntry?: {
+      findMany(args: unknown): Promise<Array<{ slug: string; payload: Prisma.JsonValue }>>;
+    };
+  }).globalCatalogEntry;
+  if (!catalogClient) return normalizeProgressionRules(null);
+  const entries = await catalogClient.findMany({
+    where: { category: 'EXP e progressão', isActive: true },
+  });
+  const thresholdEntry = entries.find((entry: { slug: string }) => entry.slug === 'limites-exp-acumulados');
+  const limits = entries
+    .filter((entry: { slug: string }) => entry.slug !== 'limites-exp-acumulados')
+    .map((entry: { payload: Prisma.JsonValue }) => entry.payload)
+    .filter((payload: Prisma.JsonValue): payload is Prisma.JsonObject =>
+      isRecord(payload) &&
+      typeof payload.levelFrom === 'number' &&
+      typeof payload.levelTo === 'number' &&
+      typeof payload.limit === 'number')
+    .map((payload: Prisma.JsonObject) => ({
+      levelFrom: payload.levelFrom as number,
+      levelTo: payload.levelTo as number,
+      limit: payload.limit as number,
+      pointsPerLevel: typeof payload.pointsPerLevel === 'number' ? payload.pointsPerLevel : 1,
+      skillPurchaseCost: typeof payload.skillPurchaseCost === 'number' ? payload.skillPurchaseCost : 1,
+    }));
+  const thresholds = isRecord(thresholdEntry?.payload) && Array.isArray(thresholdEntry.payload.experienceThresholds)
+    ? thresholdEntry.payload.experienceThresholds as number[]
+    : undefined;
+  return normalizeProgressionRules({
+    ...(thresholds ? { experienceThresholds: thresholds } : {}),
+    ...(limits.length > 0 ? { attributeLimits: limits } : {}),
+  });
+}
+
 function mapGlobalCatalogEntry(entry: {
   id: string;
   category: string;
@@ -6874,6 +7897,107 @@ function validateGlobalCatalogEntry(entry: GlobalCatalogEntryInput): ItemMechani
   return validateMechanicalInput(entry.mechanics ?? pendingItemMechanics);
 }
 
+function parseRuleAttributes(input: unknown): RuleAttribute[] {
+  if (!Array.isArray(input) || input.length === 0) {
+    throw new RangeError('O conjunto de regras precisa manter ao menos um atributo.');
+  }
+  return input.map((value) => {
+    if (!isRecord(value) ||
+      typeof value.code !== 'string' ||
+      typeof value.name !== 'string' ||
+      typeof value.description !== 'string' ||
+      typeof value.minValue !== 'number' || !Number.isSafeInteger(value.minValue) ||
+      typeof value.maxValue !== 'number' || !Number.isSafeInteger(value.maxValue) ||
+      typeof value.maxAtCreation !== 'number' || !Number.isSafeInteger(value.maxAtCreation) ||
+      typeof value.sortOrder !== 'number' || !Number.isSafeInteger(value.sortOrder)) {
+      throw new RangeError('Revise os campos dos atributos e informe valores inteiros válidos.');
+    }
+    return {
+      code: value.code.trim(),
+      name: value.name.trim(),
+      description: value.description.trim(),
+      minValue: value.minValue,
+      maxValue: value.maxValue,
+      maxAtCreation: value.maxAtCreation,
+      sortOrder: value.sortOrder,
+    };
+  });
+}
+
+function parseRuleSkills(input: unknown): RuleSkill[] {
+  if (!Array.isArray(input) || input.length === 0) {
+    throw new RangeError('O conjunto de regras precisa manter ao menos uma perícia.');
+  }
+  return input.map((value) => {
+    if (!isRecord(value) ||
+      typeof value.code !== 'string' ||
+      typeof value.name !== 'string' ||
+      typeof value.description !== 'string' ||
+      typeof value.defaultAttributeCode !== 'string' ||
+      typeof value.minRank !== 'number' || !Number.isSafeInteger(value.minRank) ||
+      typeof value.maxRank !== 'number' || !Number.isSafeInteger(value.maxRank) ||
+      typeof value.maxAtCreation !== 'number' || !Number.isSafeInteger(value.maxAtCreation) ||
+      typeof value.sortOrder !== 'number' || !Number.isSafeInteger(value.sortOrder)) {
+      throw new RangeError('Revise os campos das perícias e informe valores inteiros válidos.');
+    }
+    return {
+      code: value.code.trim(),
+      name: value.name.trim(),
+      description: value.description.trim(),
+      defaultAttributeCode: value.defaultAttributeCode.trim(),
+      minRank: value.minRank,
+      maxRank: value.maxRank,
+      maxAtCreation: value.maxAtCreation,
+      sortOrder: value.sortOrder,
+    };
+  });
+}
+
+function parseRuleConfiguration(input: unknown): Pick<
+  GameRules,
+  'creationAttributePoints' | 'creationSkillPoints' | 'startingLevel' |
+  'hpBase' | 'hpPerAttribute' | 'hpPerLevel' | 'hpAttributeCode' |
+  'defenseBase' | 'defenseAttributeCode' | 'initiativeAttributeCode' |
+  'initiativeSkillCode' | 'criticalMargin'
+> {
+  if (!isRecord(input)) throw new RangeError('Informe a configuração das regras.');
+  const integerFields = [
+    'creationAttributePoints', 'creationSkillPoints', 'startingLevel',
+    'hpBase', 'hpPerAttribute', 'hpPerLevel', 'defenseBase', 'criticalMargin',
+  ] as const;
+  if (integerFields.some((field) => typeof input[field] !== 'number' || !Number.isSafeInteger(input[field]))) {
+    throw new RangeError('Os campos numéricos das regras devem ser inteiros válidos.');
+  }
+  const codeFields = [
+    'hpAttributeCode', 'defenseAttributeCode', 'initiativeAttributeCode', 'initiativeSkillCode',
+  ] as const;
+  if (codeFields.some((field) => typeof input[field] !== 'string' || !(input[field] as string).trim())) {
+    throw new RangeError('Os atributos e perícias usados pelas regras são obrigatórios.');
+  }
+  return {
+    creationAttributePoints: input.creationAttributePoints as number,
+    creationSkillPoints: input.creationSkillPoints as number,
+    startingLevel: input.startingLevel as number,
+    hpBase: input.hpBase as number,
+    hpPerAttribute: input.hpPerAttribute as number,
+    hpPerLevel: input.hpPerLevel as number,
+    hpAttributeCode: (input.hpAttributeCode as string).trim(),
+    defenseBase: input.defenseBase as number,
+    defenseAttributeCode: (input.defenseAttributeCode as string).trim(),
+    initiativeAttributeCode: (input.initiativeAttributeCode as string).trim(),
+    initiativeSkillCode: (input.initiativeSkillCode as string).trim(),
+    criticalMargin: input.criticalMargin as number,
+  };
+}
+
+function validateEditableRules(rules: GameRules): void {
+  try {
+    validateGameRules(rules);
+  } catch (error) {
+    throw new RangeError(error instanceof Error ? error.message : 'A configuração dos atributos é inválida.');
+  }
+}
+
 function validateMechanicalInput(input: unknown): ItemMechanics {
   try {
     return parseItemMechanics(input);
@@ -6901,6 +8025,55 @@ function assertSameSurvivalFingerprint(
   ) {
     throw new CampaignAccessError('O requestId já foi usado em outra operação.', 409);
   }
+}
+
+function readAttributeImprovementReplay(
+  request: {
+    adventureId: string;
+    actorUserId: string;
+    kind: string;
+    result: Prisma.JsonValue;
+  },
+  sessionId: string,
+  userId: string,
+  combatantId: string,
+  attributeCode: string,
+): AdventureState {
+  const result = readJsonRecord(request.result);
+  if (
+    request.kind !== 'ATTRIBUTE_IMPROVEMENT' ||
+    request.adventureId !== sessionId ||
+    request.actorUserId !== userId ||
+    result.replayVersion !== 1 ||
+    result.combatantId !== combatantId ||
+    result.attributeCode !== attributeCode ||
+    !isRecord(result.state)
+  ) {
+    throw new CampaignAccessError('O requestId já foi usado em outra operação.', 409);
+  }
+  return result.state as unknown as AdventureState;
+}
+
+function readSkillImprovementReplay(
+  request: { adventureId: string; actorUserId: string; kind: string; result: Prisma.JsonValue },
+  sessionId: string,
+  userId: string,
+  combatantId: string,
+  skillCode: string,
+): AdventureState {
+  const result = readJsonRecord(request.result);
+  if (
+    request.kind !== 'SKILL_IMPROVEMENT' ||
+    request.adventureId !== sessionId ||
+    request.actorUserId !== userId ||
+    result.replayVersion !== 1 ||
+    result.combatantId !== combatantId ||
+    result.skillCode !== skillCode ||
+    !isRecord(result.state)
+  ) {
+    throw new CampaignAccessError('O requestId já foi usado em outra operação.', 409);
+  }
+  return result.state as unknown as AdventureState;
 }
 
 function persistedSurvivalActionResult(
@@ -7185,7 +8358,7 @@ function experienceRequestKey(campaignId: string, requestId: string): string {
 
 function progressCharacter<T extends Pick<
   CombatantSheet,
-  'level' | 'experience' | 'attributePoints' | 'skillPoints' | 'advantagePoints'
+  'level' | 'experience' | 'advancementPoints' | 'attributePoints' | 'skillPoints'
 >>(
   character: T,
   amount: number,
@@ -7193,14 +8366,13 @@ function progressCharacter<T extends Pick<
 ): T {
   const experience = (character.experience ?? 0) + amount;
   const level = Math.max(character.level, levelForExperience(experience, rules));
-  const levelsGained = Math.max(0, level - character.level);
   return {
     ...character,
     experience,
     level,
-    attributePoints: (character.attributePoints ?? 0) + levelsGained * rules.attributePointsPerLevel,
-    skillPoints: (character.skillPoints ?? 0) + levelsGained * rules.skillPointsPerLevel,
-    advantagePoints: (character.advantagePoints ?? 0) + levelsGained * rules.advantagePointsPerLevel,
+    advancementPoints: (character.advancementPoints ??
+      ((character.attributePoints ?? 0) + (character.skillPoints ?? 0))) +
+      progressionPointsBetween(character.level, level, rules),
   };
 }
 

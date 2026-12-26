@@ -33,9 +33,11 @@ export interface CombatantSheet {
   hunger?: number;
   thirst?: number;
   experience?: number;
+  advancementPoints?: number;
+  /** @deprecated Legacy unshared attribute-purchase balance. */
   attributePoints?: number;
+  /** @deprecated Legacy unshared skill-purchase balance. */
   skillPoints?: number;
-  advantagePoints?: number;
 }
 
 export function validateCharacterDraft(

@@ -47,9 +47,11 @@ export interface CreatureStatBlock {
   maxHp: number;
   defense: number;
   experience: number;
-  attributePoints: number;
-  skillPoints: number;
-  advantagePoints: number;
+  advancementPoints: number;
+  /** Legacy snapshots may contain separate balances. */
+  attributePoints?: number;
+  /** Legacy snapshots may contain separate balances. */
+  skillPoints?: number;
 }
 
 export type CreatureBehavior =

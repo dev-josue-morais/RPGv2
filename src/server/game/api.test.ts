@@ -4,7 +4,7 @@ import test from 'node:test';
 import type { AddressInfo } from 'node:net';
 import { createApp } from '../app.js';
 import type { AuthVerifier } from '../auth.js';
-import { defaultRules } from '../../shared/game/rules.js';
+import { defaultRules, type RuleAttribute, type RuleSkill } from '../../shared/game/rules.js';
 import type { AiProvider } from './ai-provider.js';
 import { createPlayerCharacter } from './engine.js';
 import {
@@ -71,6 +71,148 @@ test('serves configurable default rules and reports temporary memory storage', a
     assert.equal(body.rules.slug, defaultRules.slug);
     assert.equal(body.rules.skills.length, 13);
   });
+});
+
+test('exposes default rule attributes to administrators and versions attribute edits', async () => {
+  class GlobalAdminMemoryRepository extends MemoryGameRepository {
+    override async isGlobalAdministrator(userId: string): Promise<boolean> {
+      return userId === 'test-user';
+    }
+  }
+  const repository = new GlobalAdminMemoryRepository();
+
+  await withServer(async (baseUrl) => {
+    const listResponse = await fetch(`${baseUrl}/api/admin/rules/attributes`);
+    const listBody = await listResponse.json();
+    assert.equal(listResponse.status, 200);
+    assert.equal(listBody.attributes.length, 5);
+    assert.equal(listBody.attributes.find((attribute: RuleAttribute) => attribute.code === 'potencia').name, 'Potência');
+
+    const attributes = listBody.attributes.map((attribute: RuleAttribute) =>
+      attribute.code === 'potencia'
+        ? { ...attribute, description: 'Força e impacto físico, editados no painel.' }
+        : attribute,
+    );
+    const updateResponse = await fetch(`${baseUrl}/api/admin/rules/attributes`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ attributes }),
+    });
+    const updateBody = await updateResponse.json();
+    assert.equal(updateResponse.status, 200);
+    assert.equal(updateBody.version, 2);
+
+    const rulesResponse = await fetch(`${baseUrl}/api/rules/default`);
+    const rulesBody = await rulesResponse.json();
+    assert.equal(rulesBody.rules.attributes.find((attribute: RuleAttribute) => attribute.code === 'potencia').description,
+      'Força e impacto físico, editados no painel.');
+    assert.equal(rulesBody.rules.version, 2);
+
+    const invalidAttributes = updateBody.attributes.map((attribute: RuleAttribute) =>
+      attribute.code === 'potencia' ? { ...attribute, maxAtCreation: -1 } : attribute,
+    );
+    const invalidResponse = await fetch(`${baseUrl}/api/admin/rules/attributes`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ attributes: invalidAttributes }),
+    });
+    assert.equal(invalidResponse.status, 400);
+    assert.equal((await repository.getDefaultRules()).version, 2);
+
+    const newAttribute = {
+      code: 'resolucao',
+      name: 'Resolução',
+      description: 'Capacidade de manter o foco.',
+      minValue: 0,
+      maxValue: 5,
+      maxAtCreation: 3,
+      sortOrder: 6,
+    };
+    const addResponse = await fetch(`${baseUrl}/api/admin/rules/attributes`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ attributes: [...updateBody.attributes, newAttribute] }),
+    });
+    assert.equal(addResponse.status, 200);
+    const addedRules = await repository.getDefaultRules();
+    assert.equal(addedRules.version, 3);
+    assert.equal(addedRules.attributes.some((attribute) => attribute.code === 'resolucao'), true);
+  }, repository);
+});
+
+test('denies access to default rule attributes for non-administrators', async () => {
+  await withServer(async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/api/admin/rules/attributes`);
+    assert.equal(response.status, 403);
+  });
+});
+
+test('exposes and versions default rule skills for administrators', async () => {
+  class GlobalAdminMemoryRepository extends MemoryGameRepository {
+    override async isGlobalAdministrator(userId: string): Promise<boolean> {
+      return userId === 'test-user';
+    }
+  }
+  const repository = new GlobalAdminMemoryRepository();
+
+  await withServer(async (baseUrl) => {
+    const listResponse = await fetch(`${baseUrl}/api/admin/rules/skills`);
+    const listBody = await listResponse.json();
+    assert.equal(listResponse.status, 200);
+    assert.equal(listBody.skills.length, defaultRules.skills.length);
+
+    const skills = listBody.skills.map((skill: RuleSkill) =>
+      skill.code === 'atletismo'
+        ? { ...skill, description: 'Escalar, correr e saltar, editado no painel.' }
+        : skill,
+    );
+    const updateResponse = await fetch(`${baseUrl}/api/admin/rules/skills`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ skills }),
+    });
+    const updateBody = await updateResponse.json();
+    assert.equal(updateResponse.status, 200);
+    assert.equal(updateBody.version, 2);
+    assert.equal(
+      updateBody.skills.find((skill: RuleSkill) => skill.code === 'atletismo').description,
+      'Escalar, correr e saltar, editado no painel.',
+    );
+  }, repository);
+});
+
+test('exposes and versions the default RPG rule configuration', async () => {
+  class GlobalAdminMemoryRepository extends MemoryGameRepository {
+    override async isGlobalAdministrator(userId: string): Promise<boolean> {
+      return userId === 'test-user';
+    }
+  }
+  const repository = new GlobalAdminMemoryRepository();
+
+  await withServer(async (baseUrl) => {
+    const listResponse = await fetch(`${baseUrl}/api/admin/rules/configuration`);
+    const listBody = await listResponse.json();
+    assert.equal(listResponse.status, 200);
+    assert.equal(listBody.configuration.hpAttributeCode, 'vigor');
+
+    const configuration = {
+      ...listBody.configuration,
+      creationAttributePoints: 12,
+      hpBase: 12,
+      criticalMargin: 6,
+    };
+    const updateResponse = await fetch(`${baseUrl}/api/admin/rules/configuration`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ configuration }),
+    });
+    const updateBody = await updateResponse.json();
+    assert.equal(updateResponse.status, 200);
+    assert.equal(updateBody.version, 2);
+    assert.equal(updateBody.rules.creationAttributePoints, 12);
+    assert.equal(updateBody.rules.hpBase, 12);
+    assert.equal(updateBody.rules.criticalMargin, 6);
+  }, repository);
 });
 
 test('requires a requestId for container refills', async () => {
@@ -310,6 +452,51 @@ test('campaign invites are authenticated and participant administration is leade
     const manualExperienceBody = await manualExperience.json();
     assert.equal(manualExperience.status, 200);
     assert.equal(manualExperienceBody.adventure.character.experience, 100);
+
+    const forgedAttributeImprovement = await fetch(`${baseUrl}/api/adventures/session-api-test/attributes`, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer player-token',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        combatantId: leaderCharacter.id,
+        attributeCode: 'potencia',
+        requestId: 'player-attribute-request',
+      }),
+    });
+    assert.equal(forgedAttributeImprovement.status, 403);
+
+    const attributeImprovementRequest = {
+      combatantId: leaderCharacter.id,
+      attributeCode: 'potencia',
+      requestId: 'leader-attribute-request',
+    };
+    const attributeImprovement = await fetch(`${baseUrl}/api/adventures/session-api-test/attributes`, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer leader-token',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(attributeImprovementRequest),
+    });
+    const attributeImprovementBody = await attributeImprovement.json();
+    assert.equal(attributeImprovement.status, 200);
+    assert.equal(attributeImprovementBody.adventure.character.attributes.potencia, 3);
+    assert.equal(attributeImprovementBody.adventure.character.advancementPoints, 0);
+
+    const attributeImprovementReplay = await fetch(`${baseUrl}/api/adventures/session-api-test/attributes`, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer leader-token',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(attributeImprovementRequest),
+    });
+    const attributeReplayBody = await attributeImprovementReplay.json();
+    assert.equal(attributeImprovementReplay.status, 200);
+    assert.equal(attributeReplayBody.adventure.character.attributes.potencia, 3);
+    assert.equal(attributeReplayBody.adventure.character.advancementPoints, 0);
 
     const unauthorizedAction = await fetch(`${baseUrl}/api/adventures/session-api-test/actions`, {
       method: 'POST',

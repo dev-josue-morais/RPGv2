@@ -229,9 +229,9 @@ model Combatant {
   thirst                       Int                           @default(100)
   survivalDamageMinutes        Int                           @default(0)
   experience                   Int                           @default(0)
+  advancementPoints            Int                           @default(0)
   attributePoints              Int                           @default(0)
   skillPoints                  Int                           @default(0)
-  advantagePoints              Int                           @default(0)
   progressionHistory           Json?
   equipment                    CombatEquipment[]
   combatDistancesAsFirst       AdventureCombatDistance[]     @relation("CombatDistanceFirst")

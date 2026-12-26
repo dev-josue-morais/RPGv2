@@ -98,6 +98,90 @@ export function createApp(
     });
   });
 
+  app.get('/api/admin/rules/attributes', async (_request, response) => {
+    const userId = authenticatedUserId(response);
+    if (!await repository.isGlobalAdministrator(userId)) {
+      response.status(403).json({ error: 'Acesso administrativo global exclusivo.' });
+      return;
+    }
+    const rules = await repository.getDefaultRules();
+    response.json({ attributes: rules.attributes, version: rules.version });
+  });
+
+  app.put('/api/admin/rules/attributes', async (request, response) => {
+    if (!isRecord(request.body) || !Array.isArray(request.body.attributes)) {
+      response.status(400).json({ error: 'Informe a lista de atributos válida.' });
+      return;
+    }
+    const rules = await repository.updateDefaultRuleAttributes(
+      authenticatedUserId(response),
+      request.body.attributes,
+    );
+    response.json({ attributes: rules.attributes, version: rules.version });
+  });
+
+  app.get('/api/admin/rules/skills', async (_request, response) => {
+    const userId = authenticatedUserId(response);
+    if (!await repository.isGlobalAdministrator(userId)) {
+      response.status(403).json({ error: 'Acesso administrativo global exclusivo.' });
+      return;
+    }
+    const rules = await repository.getDefaultRules();
+    response.json({ skills: rules.skills, attributes: rules.attributes, version: rules.version });
+  });
+
+  app.put('/api/admin/rules/skills', async (request, response) => {
+    if (!isRecord(request.body) || !Array.isArray(request.body.skills)) {
+      response.status(400).json({ error: 'Informe a lista de perícias válida.' });
+      return;
+    }
+    const rules = await repository.updateDefaultRuleSkills(
+      authenticatedUserId(response),
+      request.body.skills,
+    );
+    response.json({ skills: rules.skills, attributes: rules.attributes, version: rules.version });
+  });
+
+  app.get('/api/admin/rules/configuration', async (_request, response) => {
+    const userId = authenticatedUserId(response);
+    if (!await repository.isGlobalAdministrator(userId)) {
+      response.status(403).json({ error: 'Acesso administrativo global exclusivo.' });
+      return;
+    }
+    const rules = await repository.getDefaultRules();
+    response.json({
+      configuration: {
+        creationAttributePoints: rules.creationAttributePoints,
+        creationSkillPoints: rules.creationSkillPoints,
+        startingLevel: rules.startingLevel,
+        hpBase: rules.hpBase,
+        hpPerAttribute: rules.hpPerAttribute,
+        hpPerLevel: rules.hpPerLevel,
+        hpAttributeCode: rules.hpAttributeCode,
+        defenseBase: rules.defenseBase,
+        defenseAttributeCode: rules.defenseAttributeCode,
+        initiativeAttributeCode: rules.initiativeAttributeCode,
+        initiativeSkillCode: rules.initiativeSkillCode,
+        criticalMargin: rules.criticalMargin,
+      },
+      attributes: rules.attributes,
+      skills: rules.skills,
+      version: rules.version,
+    });
+  });
+
+  app.put('/api/admin/rules/configuration', async (request, response) => {
+    if (!isRecord(request.body) || !isRecord(request.body.configuration)) {
+      response.status(400).json({ error: 'Informe a configuração das regras.' });
+      return;
+    }
+    const rules = await repository.updateDefaultRuleConfiguration(
+      authenticatedUserId(response),
+      request.body.configuration,
+    );
+    response.json({ rules, version: rules.version });
+  });
+
   app.get('/api/admin/catalog', async (request, response) => {
     const category = typeof request.query.category === 'string' ? request.query.category : undefined;
     response.json({
@@ -148,6 +232,11 @@ export function createApp(
   app.delete('/api/admin/catalog/:entryId', async (request, response) => {
     await repository.removeGlobalCatalogEntry(authenticatedUserId(response), request.params.entryId);
     response.json({ removed: true });
+  });
+
+  app.delete('/api/admin/progression/:entryId', async (request, response) => {
+    await repository.deleteProgressionCatalogEntry(authenticatedUserId(response), request.params.entryId);
+    response.json({ deleted: true });
   });
 
   app.get('/api/admin/economy', async (_request, response) => {
@@ -208,6 +297,46 @@ export function createApp(
       request.body.amount,
       request.body.reason,
       request.body.operationId,
+      request.body.requestId,
+    );
+    realtime.publish(adventure.campaign.id, 'ADVENTURE_ACTION', { adventure: state }, adventure.session.id);
+    response.json({ adventure: state });
+  });
+
+  app.post('/api/adventures/:sessionId/attributes', async (request, response) => {
+    if (!isRecord(request.body) || typeof request.body.combatantId !== 'string' ||
+      typeof request.body.attributeCode !== 'string' || typeof request.body.requestId !== 'string') {
+      response.status(400).json({ error: 'Informe personagem, atributo e requestId.' });
+      return;
+    }
+    const userId = authenticatedUserId(response);
+    const adventure = await adventures.getAdventure(request.params.sessionId, userId);
+    const state = await repository.improveCharacterAttribute(
+      adventure.campaign.id,
+      request.params.sessionId,
+      userId,
+      request.body.combatantId,
+      request.body.attributeCode,
+      request.body.requestId,
+    );
+    realtime.publish(adventure.campaign.id, 'ADVENTURE_ACTION', { adventure: state }, adventure.session.id);
+    response.json({ adventure: state });
+  });
+
+  app.post('/api/adventures/:sessionId/skills', async (request, response) => {
+    if (!isRecord(request.body) || typeof request.body.combatantId !== 'string' ||
+      typeof request.body.skillCode !== 'string' || typeof request.body.requestId !== 'string') {
+      response.status(400).json({ error: 'Informe personagem, perícia e requestId.' });
+      return;
+    }
+    const userId = authenticatedUserId(response);
+    const adventure = await adventures.getAdventure(request.params.sessionId, userId);
+    const state = await repository.improveCharacterSkill(
+      adventure.campaign.id,
+      request.params.sessionId,
+      userId,
+      request.body.combatantId,
+      request.body.skillCode,
       request.body.requestId,
     );
     realtime.publish(adventure.campaign.id, 'ADVENTURE_ACTION', { adventure: state }, adventure.session.id);

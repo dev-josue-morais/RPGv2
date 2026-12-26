@@ -1,5 +1,7 @@
 import { PrismaPg } from '@prisma/adapter-pg';
 import { defaultRules } from '../src/shared/game/rules.js';
+import { defaultProgressionRules } from '../src/shared/game/progression.js';
+import { pendingItemMechanics } from '../src/shared/game/items.js';
 import { PrismaClient } from '../src/generated/prisma/client.js';
 
 const connectionString = process.env.DIRECT_URL ?? process.env.DATABASE_URL;
@@ -68,6 +70,42 @@ async function seedDefaultRules(): Promise<void> {
     })),
     skipDuplicates: true,
   });
+
+  await prisma.globalCatalogEntry.upsert({
+    where: { category_slug: { category: 'EXP e progressão', slug: 'limites-exp-acumulados' } },
+    create: {
+      category: 'EXP e progressão',
+      slug: 'limites-exp-acumulados',
+      name: 'Limites acumulados de EXP',
+      description: 'Limites acumulados que acionam a subida de nível.',
+      payload: { experienceThresholds: [...defaultProgressionRules.experienceThresholds] },
+      mechanics: pendingItemMechanics,
+      version: 1,
+      isActive: true,
+    },
+    update: {},
+  });
+  await Promise.all(defaultProgressionRules.attributeLimits.map((limit) =>
+    prisma.globalCatalogEntry.upsert({
+      where: {
+        category_slug: {
+          category: 'EXP e progressão',
+          slug: `limite-niveis-${limit.levelFrom}-${limit.levelTo}`,
+        },
+      },
+      create: {
+        category: 'EXP e progressão',
+        slug: `limite-niveis-${limit.levelFrom}-${limit.levelTo}`,
+        name: `Limite dos níveis ${limit.levelFrom}–${limit.levelTo}`,
+        description: `Limite de atributos: ${limit.limit}.`,
+        payload: limit,
+        mechanics: pendingItemMechanics,
+        version: 1,
+        isActive: true,
+      },
+      update: {},
+    }),
+  ));
 
   console.log(`Regras padrão prontas: ${ruleSet.slug}`);
 }

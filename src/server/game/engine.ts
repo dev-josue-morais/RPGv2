@@ -12,6 +12,7 @@ import {
   type GameRules,
   type RuleWeapon,
 } from '../../shared/game/rules.js';
+import { attributeLimitForLevel, skillPurchaseCostForLevel, type ProgressionRules } from '../../shared/game/progression.js';
 import { rollDie, type RandomInt, secureRandomInt } from './dice.js';
 
 export type CheckOutcome = 'CRITICAL_FAILURE' | 'FAILURE' | 'SUCCESS' | 'CRITICAL_SUCCESS';
@@ -137,6 +138,101 @@ export function createPlayerCharacter(
       maxHp: derived.maxHp,
       defense: derived.defense,
     },
+  };
+}
+
+export function improveCharacterAttribute(
+  rules: GameRules,
+  progressionRules: ProgressionRules,
+  character: CombatantSheet,
+  attributeCode: string,
+): CombatantSheet {
+  if (character.kind !== 'PLAYER') {
+    throw new RangeError('Somente personagens jogadores podem evoluir atributos desta forma.');
+  }
+  if (!progressionRules.enabled) {
+    throw new RangeError('A progressão está desativada nesta campanha.');
+  }
+  if (!Number.isInteger(character.level) ||
+    character.level < rules.startingLevel ||
+    character.level > progressionRules.maxLevel) {
+    throw new RangeError('O nível do personagem é inválido para evolução.');
+  }
+
+  const definition = rules.attributes.find((attribute) => attribute.code === attributeCode);
+  if (!definition) {
+    throw new RangeError('O atributo não faz parte deste conjunto de regras.');
+  }
+  const pointBalance = character.advancementPoints ?? (
+    (character.attributePoints ?? 0) + (character.skillPoints ?? 0)
+  );
+  if (!Number.isSafeInteger(pointBalance) || pointBalance < 1) {
+    throw new RangeError('O personagem não possui pontos de atributo suficientes.');
+  }
+
+  const levelLimit = attributeLimitForLevel(character.level, progressionRules);
+  for (const [code, value] of Object.entries(character.attributes)) {
+    const attribute = rules.attributes.find((candidate) => candidate.code === code);
+    if (!attribute) {
+      throw new RangeError(`Atributo desconhecido na ficha: ${code}.`);
+    }
+    if (!Number.isInteger(value) || value < attribute.minValue || value > levelLimit) {
+      throw new RangeError(`O valor atual de ${attribute.name} excede os limites do nível ${character.level}.`);
+    }
+  }
+  for (const attribute of rules.attributes) {
+    if (!Number.isInteger(character.attributes[attribute.code])) {
+      throw new RangeError(`Valor ausente ou inválido para o atributo ${attribute.name}.`);
+    }
+  }
+
+  const currentValue = character.attributes[attributeCode];
+  if (currentValue >= levelLimit) {
+    throw new RangeError(`${definition.name} já atingiu o limite ${levelLimit} do nível ${character.level}.`);
+  }
+
+  const attributes = { ...character.attributes, [attributeCode]: currentValue + 1 };
+  const derived = calculateDerivedStats(
+    rules,
+    attributes,
+    character.level,
+    character.armorBonus,
+    character.shieldBonus,
+  );
+  return {
+    ...character,
+    attributes,
+    advancementPoints: pointBalance - 1,
+    maxHp: derived.maxHp,
+    defense: derived.defense,
+  };
+}
+
+export function improveCharacterSkill(
+  rules: GameRules,
+  progressionRules: ProgressionRules,
+  character: CombatantSheet,
+  skillCode: string,
+): CombatantSheet {
+  if (character.kind !== 'PLAYER') throw new RangeError('Somente personagens jogadores podem evoluir perícias desta forma.');
+  if (!progressionRules.enabled) throw new RangeError('A progressão está desativada nesta campanha.');
+  const definition = rules.skills.find((skill) => skill.code === skillCode);
+  if (!definition) throw new RangeError('A perícia não faz parte deste conjunto de regras.');
+  const cost = skillPurchaseCostForLevel(character.level, progressionRules);
+  const points = character.advancementPoints ?? (
+    (character.attributePoints ?? 0) + (character.skillPoints ?? 0)
+  );
+  if (!Number.isSafeInteger(points) || points < cost) {
+    throw new RangeError(`São necessários ${cost} pontos de perícia.`);
+  }
+  const current = character.skills[skillCode] ?? 0;
+  if (!Number.isSafeInteger(current) || current < definition.minRank || current >= definition.maxRank) {
+    throw new RangeError(`${definition.name} já atingiu o limite permitido.`);
+  }
+  return {
+    ...character,
+    skills: { ...character.skills, [skillCode]: current + 1 },
+    advancementPoints: points - cost,
   };
 }
 

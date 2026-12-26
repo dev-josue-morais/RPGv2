@@ -232,11 +232,30 @@ test('food consumption restores hunger and refuses absent inventory', async () =
     category: 'ALIMENTO',
     maxStack: 99,
     itemType: 'FOOD',
+    basePriceBronze: '1',
     availableQuantity: 10,
     properties: { kind: 'FOOD', satiety: 20 },
     isActive: true,
   });
-  await repository.updateCharacterInventory('campaign-food', created.state.session.id, 'user-food', character.id, item.id, 2, 'NORMAL', 'Kit');
+  await repository.updateCharacterWallet(
+    'campaign-food',
+    created.state.session.id,
+    'user-food',
+    character.id,
+    '10',
+    'RECEIVE',
+    'Saldo de teste',
+    'food-funds-1',
+  );
+  await repository.purchaseItem(
+    'campaign-food',
+    created.state.session.id,
+    'user-food',
+    character.id,
+    item.id,
+    2,
+    'food-purchase-1',
+  );
   const hungerBefore = created.state.character.hunger ?? 100;
   const result = await repository.consumeFood('campaign-food', created.state.session.id, 'user-food', character.id, item.id, 1, 'eat-request-1');
   assert.equal(result.character.hunger, Math.min(100, hungerBefore + 20));
@@ -259,6 +278,7 @@ test('food consumption replay is parameter-bound and concurrent retries consume 
     category: 'ALIMENTO',
     maxStack: 99,
     itemType: 'FOOD',
+    basePriceBronze: '1',
     availableQuantity: 10,
     properties: { kind: 'FOOD', satiety: 20 },
     isActive: true,
@@ -273,15 +293,24 @@ test('food consumption replay is parameter-bound and concurrent retries consume 
     properties: { kind: 'FOOD', satiety: 10 },
     isActive: true,
   });
-  await repository.updateCharacterInventory(
+  await repository.updateCharacterWallet(
+    'food-replay-campaign',
+    created.state.session.id,
+    'food-leader',
+    firstCharacter.id,
+    '10',
+    'RECEIVE',
+    'Saldo de teste',
+    'food-funds-2',
+  );
+  await repository.purchaseItem(
     'food-replay-campaign',
     created.state.session.id,
     'food-leader',
     firstCharacter.id,
     food.id,
     2,
-    'NORMAL',
-    'Kit',
+    'food-purchase-2',
   );
 
   const [first, concurrentRetry] = await Promise.all([

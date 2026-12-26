@@ -295,9 +295,10 @@ test('does not treat unknown item weight as zero when checking creature capacity
 test('derives starting experience and unspent points from campaign progression', () => {
   const progressionRules = {
     ...defaultProgressionRules,
-    attributePointsPerLevel: 2,
-    skillPointsPerLevel: 3,
-    advantagePointsPerLevel: 1,
+    attributeLimits: defaultProgressionRules.attributeLimits.map((range) => ({
+      ...range,
+      pointsPerLevel: 3,
+    })),
   };
   const details = {
     classification: configured('IMPORTANT_NPC' satisfies CreatureRole),
@@ -322,8 +323,6 @@ test('derives starting experience and unspent points from campaign progression',
     'creature-level-four',
   ).snapshot;
   assert.equal(snapshot.sheet.experience, 600);
-  assert.equal(snapshot.sheet.attributePoints, 6);
-  assert.equal(snapshot.sheet.skillPoints, 9);
-  assert.equal(snapshot.sheet.advantagePoints, 3);
+  assert.equal(snapshot.sheet.advancementPoints, 9);
 });
 
