@@ -82,7 +82,10 @@ async function seedDefaultRules(): Promise<void> {
       slug: 'limites-exp-acumulados',
       name: 'Limites acumulados de EXP',
       description: 'Limites acumulados que acionam a subida de nível.',
-      payload: { experienceThresholds: [...defaultProgressionRules.experienceThresholds] },
+      payload: {
+        experienceThresholds: [...defaultProgressionRules.experienceThresholds],
+        skillPurchaseCost: defaultProgressionRules.skillPurchaseCost,
+      },
       mechanics: jsonValue(pendingItemMechanics),
       version: 1,
       isActive: true,

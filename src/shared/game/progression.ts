@@ -7,13 +7,13 @@ export const experienceThresholds: readonly number[] = [
 export interface ProgressionRules {
   enabled: boolean;
   maxLevel: number;
+  skillPurchaseCost: number;
   experienceThresholds: number[];
   attributeLimits: Array<{
     levelFrom: number;
     levelTo: number;
     limit: number;
     pointsPerLevel: number;
-    skillPurchaseCost: number;
   }>;
   combatExperience?: {
     amount: number;
@@ -24,16 +24,17 @@ export interface ProgressionRules {
 export const defaultProgressionRules: ProgressionRules = {
   enabled: true,
   maxLevel: 30,
+  skillPurchaseCost: 1,
   experienceThresholds: [...experienceThresholds],
   attributeLimits: [
-    { levelFrom: 1, levelTo: 3, limit: 3, pointsPerLevel: 1, skillPurchaseCost: 1 },
-    { levelFrom: 4, levelTo: 7, limit: 4, pointsPerLevel: 1, skillPurchaseCost: 1 },
-    { levelFrom: 8, levelTo: 11, limit: 5, pointsPerLevel: 1, skillPurchaseCost: 1 },
-    { levelFrom: 12, levelTo: 15, limit: 6, pointsPerLevel: 1, skillPurchaseCost: 1 },
-    { levelFrom: 16, levelTo: 19, limit: 7, pointsPerLevel: 1, skillPurchaseCost: 1 },
-    { levelFrom: 20, levelTo: 23, limit: 8, pointsPerLevel: 1, skillPurchaseCost: 1 },
-    { levelFrom: 24, levelTo: 27, limit: 9, pointsPerLevel: 1, skillPurchaseCost: 1 },
-    { levelFrom: 28, levelTo: 30, limit: 10, pointsPerLevel: 1, skillPurchaseCost: 1 },
+    { levelFrom: 1, levelTo: 3, limit: 3, pointsPerLevel: 1 },
+    { levelFrom: 4, levelTo: 7, limit: 4, pointsPerLevel: 1 },
+    { levelFrom: 8, levelTo: 11, limit: 5, pointsPerLevel: 1 },
+    { levelFrom: 12, levelTo: 15, limit: 6, pointsPerLevel: 1 },
+    { levelFrom: 16, levelTo: 19, limit: 7, pointsPerLevel: 1 },
+    { levelFrom: 20, levelTo: 23, limit: 8, pointsPerLevel: 1 },
+    { levelFrom: 24, levelTo: 27, limit: 9, pointsPerLevel: 1 },
+    { levelFrom: 28, levelTo: 30, limit: 10, pointsPerLevel: 1 },
   ],
 };
 
@@ -71,7 +72,6 @@ export function normalizeProgressionRules(value: Partial<ProgressionRules> | nul
           levelTo: Math.max(1, Math.min(30, Math.trunc(item.levelTo))),
           limit: Math.max(0, Math.min(20, Math.trunc(item.limit))),
           pointsPerLevel: clampInteger(item.pointsPerLevel, 1, 0, 20),
-          skillPurchaseCost: clampInteger(item.skillPurchaseCost, 1, 1, 20),
         }))
         .filter((item) => item.levelTo >= item.levelFrom)
         .slice(0, 30)
@@ -79,6 +79,7 @@ export function normalizeProgressionRules(value: Partial<ProgressionRules> | nul
   return {
     enabled: typeof source.enabled === 'boolean' ? source.enabled : true,
     maxLevel: 30,
+    skillPurchaseCost: clampInteger(source.skillPurchaseCost, 1, 1, 20),
     experienceThresholds: thresholds,
     attributeLimits: limits,
     ...(combatExperience ? { combatExperience } : {}),
@@ -103,7 +104,8 @@ export function progressionPointsForLevel(level: number, rules: ProgressionRules
 }
 
 export function skillPurchaseCostForLevel(level: number, rules: ProgressionRules): number {
-  return rules.attributeLimits.find((item) => level >= item.levelFrom && level <= item.levelTo)?.skillPurchaseCost ?? 1;
+  void level;
+  return rules.skillPurchaseCost;
 }
 
 export function progressionPointsBetween(fromLevel: number, toLevel: number, rules: ProgressionRules): number {

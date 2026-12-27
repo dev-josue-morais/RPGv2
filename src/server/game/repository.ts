@@ -7743,13 +7743,17 @@ function readMemoryGlobalProgressionRules(
       levelTo: payload.levelTo as number,
       limit: payload.limit as number,
       pointsPerLevel: typeof payload.pointsPerLevel === 'number' ? payload.pointsPerLevel as number : 1,
-      skillPurchaseCost: typeof payload.skillPurchaseCost === 'number' ? payload.skillPurchaseCost as number : 1,
     }));
   const thresholds = isRecord(thresholdEntry?.payload) && Array.isArray(thresholdEntry.payload.experienceThresholds)
     ? thresholdEntry.payload.experienceThresholds as number[]
     : undefined;
+  const skillPurchaseCost = isRecord(thresholdEntry?.payload) &&
+    typeof thresholdEntry.payload.skillPurchaseCost === 'number'
+    ? thresholdEntry.payload.skillPurchaseCost as number
+    : 1;
   return normalizeProgressionRules({
     ...(thresholds ? { experienceThresholds: thresholds } : {}),
+    skillPurchaseCost,
     ...(limits.length > 0 ? { attributeLimits: limits } : {}),
   });
 }
@@ -7796,13 +7800,17 @@ async function readPrismaGlobalProgressionRules(
       levelTo: payload.levelTo as number,
       limit: payload.limit as number,
       pointsPerLevel: typeof payload.pointsPerLevel === 'number' ? payload.pointsPerLevel : 1,
-      skillPurchaseCost: typeof payload.skillPurchaseCost === 'number' ? payload.skillPurchaseCost : 1,
     }));
   const thresholds = isRecord(thresholdEntry?.payload) && Array.isArray(thresholdEntry.payload.experienceThresholds)
     ? thresholdEntry.payload.experienceThresholds as number[]
     : undefined;
+  const skillPurchaseCost = isRecord(thresholdEntry?.payload) &&
+    typeof thresholdEntry.payload.skillPurchaseCost === 'number'
+    ? thresholdEntry.payload.skillPurchaseCost as number
+    : 1;
   return normalizeProgressionRules({
     ...(thresholds ? { experienceThresholds: thresholds } : {}),
+    skillPurchaseCost,
     ...(limits.length > 0 ? { attributeLimits: limits } : {}),
   });
 }

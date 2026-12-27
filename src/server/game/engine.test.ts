@@ -188,10 +188,7 @@ test('compra perícias gastando o custo configurado pela faixa', () => {
   assert.ok(character);
   const progression = {
     ...defaultProgressionRules,
-    attributeLimits: defaultProgressionRules.attributeLimits.map((range) => ({
-      ...range,
-      skillPurchaseCost: 2,
-    })),
+    skillPurchaseCost: 2,
   };
   const withPoints = { ...character, advancementPoints: 2 };
   const upgraded = improveCharacterSkill(defaultRules, progression, withPoints, 'atletismo');

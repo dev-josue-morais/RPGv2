@@ -77,7 +77,7 @@ test('global progression catalog supplies campaign defaults and can be deleted',
     const rules = await repository.getProgressionRules('global-progression-campaign', 'progression-admin');
     assert.equal(rules.attributeLimits[0].limit, 4);
     assert.equal(rules.attributeLimits[0].pointsPerLevel, 2);
-    assert.equal(rules.attributeLimits[0].skillPurchaseCost, 2);
+    assert.equal(rules.skillPurchaseCost, 1);
   } finally {
     if (previousAdministrators === undefined) delete process.env.GLOBAL_ADMIN_USER_IDS;
     else process.env.GLOBAL_ADMIN_USER_IDS = previousAdministrators;
@@ -148,7 +148,7 @@ test('memory campaign progression snapshots ignore later global changes and rema
     assert.equal(snapshot.attributeLimits[0].pointsPerLevel, 2);
 
     await repository.updateProgressionRules('snapshot-campaign', 'progression-admin', {
-      attributeLimits: [{ levelFrom: 1, levelTo: 30, limit: 10, pointsPerLevel: 7, skillPurchaseCost: 2 }],
+      attributeLimits: [{ levelFrom: 1, levelTo: 30, limit: 10, pointsPerLevel: 7 }],
     });
     assert.equal((await repository.getProgressionRules('snapshot-campaign', 'progression-admin'))
       .attributeLimits[0].pointsPerLevel, 7);

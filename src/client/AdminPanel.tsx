@@ -91,7 +91,7 @@ export default function AdminPanel({ onBack, onSignOut }: { onBack: () => void; 
   const [rangeTo, setRangeTo] = useState('3');
   const [rangeLimit, setRangeLimit] = useState('3');
   const [rangePointsPerLevel, setRangePointsPerLevel] = useState('1');
-  const [rangeSkillPurchaseCost, setRangeSkillPurchaseCost] = useState('1');
+  const [skillPurchaseCost, setSkillPurchaseCost] = useState('1');
   const [name, setName] = useState('');
   const [slug, setSlug] = useState('');
   const [description, setDescription] = useState('');
@@ -201,6 +201,9 @@ export default function AdminPanel({ onBack, onSignOut }: { onBack: () => void; 
     setProgressionThresholds(Array.isArray(thresholdEntry?.payload.experienceThresholds)
       ? thresholdEntry!.payload.experienceThresholds.join(', ')
       : '');
+    if (typeof thresholdEntry?.payload.skillPurchaseCost === 'number') {
+      setSkillPurchaseCost(String(thresholdEntry.payload.skillPurchaseCost));
+    }
   }, [entries, category]);
 
   function selectCategory(nextCategory: string): void {
@@ -400,50 +403,6 @@ export default function AdminPanel({ onBack, onSignOut }: { onBack: () => void; 
         return;
       }
       if (category === 'EXP e progressão') {
-        const thresholds = progressionThresholds.split(',').map((value) => Number(value.trim())).filter((value) => Number.isInteger(value));
-        if (thresholds.length !== 30) throw new Error('Informe os 30 limites de EXP separados por vírgula.');
-        const rangePayload = {
-          levelFrom: Number(rangeFrom),
-          levelTo: Number(rangeTo),
-          limit: Number(rangeLimit),
-          pointsPerLevel: Number(rangePointsPerLevel),
-          skillPurchaseCost: Number(rangeSkillPurchaseCost),
-        };
-        const rangeResponse = await apiFetch('/api/admin/catalog', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            id: editingId,
-            category,
-            slug: `limite-niveis-${rangeFrom}-${rangeTo}`,
-            name: `Limite dos níveis ${rangeFrom}–${rangeTo}`,
-            description: `Limite de atributos: ${rangeLimit}; pontos por nível: ${rangePointsPerLevel}; custo de perícia: ${rangeSkillPurchaseCost}.`,
-            payload: rangePayload,
-            isActive: true,
-            version: editingId ? entries.find((entry) => entry.id === editingId)?.version ?? 1 : 1,
-          }),
-        });
-        const rangeBody = await rangeResponse.json() as { error?: string };
-        if (!rangeResponse.ok) throw new Error(rangeBody.error ?? 'Não foi possível salvar a faixa de progressão.');
-        const thresholdEntry = entries.find((entry) => entry.slug === 'limites-exp-acumulados');
-        const thresholdResponse = await apiFetch('/api/admin/catalog', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            id: thresholdEntry?.id,
-            category,
-            slug: 'limites-exp-acumulados',
-            name: 'Limites acumulados de EXP',
-            description: 'Limites acumulados que acionam a subida de nível.',
-            payload: { experienceThresholds: thresholds },
-            isActive: true,
-            version: thresholdEntry?.version ?? 1,
-          }),
-        });
-        const thresholdBody = await thresholdResponse.json() as { error?: string };
-        if (!thresholdResponse.ok) throw new Error(thresholdBody.error ?? 'Não foi possível salvar os limites de EXP.');
-        setEditingId(undefined);
-        await load();
         return;
       }
       const catalogFields = catalogFieldsForSave(payload, mechanics);
@@ -539,7 +498,9 @@ export default function AdminPanel({ onBack, onSignOut }: { onBack: () => void; 
     setRangeTo(String(typeof entry.payload.levelTo === 'number' ? entry.payload.levelTo : 3));
     setRangeLimit(String(typeof entry.payload.limit === 'number' ? entry.payload.limit : 3));
     setRangePointsPerLevel(String(typeof entry.payload.pointsPerLevel === 'number' ? entry.payload.pointsPerLevel : 1));
-    setRangeSkillPurchaseCost(String(typeof entry.payload.skillPurchaseCost === 'number' ? entry.payload.skillPurchaseCost : 1));
+    if (typeof entry.payload.skillPurchaseCost === 'number') {
+      setSkillPurchaseCost(String(entry.payload.skillPurchaseCost));
+    }
   }
 
   function editAttribute(attribute: RuleAttribute): void {
@@ -613,6 +574,89 @@ export default function AdminPanel({ onBack, onSignOut }: { onBack: () => void; 
     }
   }
 
+  async function saveProgressionThresholds(): Promise<void> {
+    setError(undefined);
+    const thresholds = progressionThresholds
+      .split(',')
+      .map((value) => Number(value.trim()))
+      .filter((value) => Number.isInteger(value));
+    const cost = Number(skillPurchaseCost);
+    if (thresholds.length !== 30) {
+      setError('Informe os 30 limites acumulados de EXP separados por vírgula.');
+      return;
+    }
+    if (!Number.isInteger(cost) || cost < 1) {
+      setError('Informe um custo válido para comprar uma perícia.');
+      return;
+    }
+    try {
+      const thresholdEntry = entries.find((entry) => entry.slug === 'limites-exp-acumulados');
+      const response = await apiFetch('/api/admin/catalog', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          id: thresholdEntry?.id,
+          category: 'EXP e progressão',
+          slug: 'limites-exp-acumulados',
+          name: 'Limites acumulados de EXP',
+          description: 'Limites acumulados que acionam a subida de nível.',
+          payload: { experienceThresholds: thresholds, skillPurchaseCost: cost },
+          isActive: true,
+          version: thresholdEntry?.version ?? 1,
+        }),
+      });
+      const body = await response.json() as { error?: string };
+      if (!response.ok) throw new Error(body.error ?? 'Não foi possível salvar a configuração global.');
+      await load();
+    } catch (thresholdError) {
+      setError(thresholdError instanceof Error ? thresholdError.message : 'Falha ao salvar a configuração global.');
+    }
+  }
+
+  async function saveProgressionRange(): Promise<void> {
+    setError(undefined);
+    const levelFrom = Number(rangeFrom);
+    const levelTo = Number(rangeTo);
+    const limit = Number(rangeLimit);
+    const pointsPerLevel = Number(rangePointsPerLevel);
+    if (
+      !Number.isInteger(levelFrom) || !Number.isInteger(levelTo) ||
+      levelFrom < 1 || levelTo > 30 || levelTo < levelFrom ||
+      !Number.isInteger(limit) || limit < 0 ||
+      !Number.isInteger(pointsPerLevel) || pointsPerLevel < 0
+    ) {
+      setError('Revise os níveis, limites e custos da faixa.');
+      return;
+    }
+    try {
+      const response = await apiFetch('/api/admin/catalog', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          id: editingId,
+          category: 'EXP e progressão',
+          slug: `limite-niveis-${levelFrom}-${levelTo}`,
+          name: `Limite dos níveis ${levelFrom}–${levelTo}`,
+          description: `Limite de atributos: ${limit}; pontos por nível: ${pointsPerLevel}.`,
+          payload: {
+            levelFrom,
+            levelTo,
+            limit,
+            pointsPerLevel,
+          },
+          isActive: true,
+          version: editingId ? entries.find((entry) => entry.id === editingId)?.version ?? 1 : 1,
+        }),
+      });
+      const body = await response.json() as { error?: string };
+      if (!response.ok) throw new Error(body.error ?? 'Não foi possível salvar a faixa.');
+      setEditingId(undefined);
+      await load();
+    } catch (rangeError) {
+      setError(rangeError instanceof Error ? rangeError.message : 'Falha ao salvar a faixa.');
+    }
+  }
+
   const hasConfiguredMechanics = [
     mechanics.kind,
     mechanics.category,
@@ -629,7 +673,7 @@ export default function AdminPanel({ onBack, onSignOut }: { onBack: () => void; 
     mechanics.storage,
   ].some((property) => property.status !== 'PENDING');
   const itemFormVisible = ['Itens', 'Armas e armaduras', 'Alimentos e bebidas'].includes(category) ||
-    editingId !== undefined ||
+    (editingId !== undefined && !['EXP e progressão', 'Regras do RPG', 'Atributos', 'Perícias'].includes(category)) ||
     Object.keys(payload).length > 0 ||
     itemType !== 'GENERAL' ||
     hasConfiguredMechanics;
@@ -796,7 +840,10 @@ export default function AdminPanel({ onBack, onSignOut }: { onBack: () => void; 
                           <button type="button" onClick={() => editSkill(skill)}>Editar</button>
                         </div>
                       ))
-                  : entries.map((entry) => (
+                  : (category === 'EXP e progressão'
+                      ? entries.filter((entry) => entry.slug !== 'limites-exp-acumulados')
+                      : entries
+                    ).map((entry) => (
                       <div className="admin-entry" key={entry.id}>
                         <strong>{entry.name}</strong>
                         <small>v{entry.version} · {entry.isActive ? 'Ativo' : 'Inativo'}</small>
@@ -964,9 +1011,20 @@ export default function AdminPanel({ onBack, onSignOut }: { onBack: () => void; 
               )}
               {category === 'EXP e progressão' && (
                 <>
+                  <fieldset>
+                    <legend>Configuração global</legend>
                   <label>Limites acumulados de EXP (30 valores separados por vírgula)
                     <textarea value={progressionThresholds} onChange={(event) => setProgressionThresholds(event.target.value)} />
                   </label>
+                  <label>Custo de pontos para comprar uma perícia
+                    <input type="number" min="1" max="20" value={skillPurchaseCost} onChange={(event) => setSkillPurchaseCost(event.target.value)} />
+                  </label>
+                    <button className="adventure-primary" type="button" onClick={() => void saveProgressionThresholds()}>
+                      Salvar configuração global
+                    </button>
+                  </fieldset>
+                  <fieldset>
+                    <legend>Faixas de níveis</legend>
                   <label>Nível inicial da faixa
                     <input type="number" min="1" max="30" value={rangeFrom} onChange={(event) => setRangeFrom(event.target.value)} />
                   </label>
@@ -979,9 +1037,10 @@ export default function AdminPanel({ onBack, onSignOut }: { onBack: () => void; 
                   <label>Pontos de atributos/perícias por nível
                     <input type="number" min="0" max="20" value={rangePointsPerLevel} onChange={(event) => setRangePointsPerLevel(event.target.value)} />
                   </label>
-                  <label>Custo de pontos para comprar uma perícia
-                    <input type="number" min="1" max="20" value={rangeSkillPurchaseCost} onChange={(event) => setRangeSkillPurchaseCost(event.target.value)} />
-                  </label>
+                    <button className="adventure-primary" type="button" onClick={() => void saveProgressionRange()}>
+                      {editingId ? 'Salvar faixa' : 'Adicionar faixa'}
+                    </button>
+                  </fieldset>
                 </>
               )}
               {itemFormVisible && (
@@ -1089,9 +1148,11 @@ export default function AdminPanel({ onBack, onSignOut }: { onBack: () => void; 
                   </fieldset>
                 </>
               )}
+              {category !== 'EXP e progressão' && (
               <button className="adventure-primary" type="submit">
                 {category === 'Regras do RPG' || editingId || editingAttributeCode || editingSkillCode ? 'Salvar alterações' : 'Cadastrar'}
               </button>
+              )}
             </form>
               </section>
             </div>
