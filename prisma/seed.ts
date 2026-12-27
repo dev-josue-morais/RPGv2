@@ -2,7 +2,7 @@ import { PrismaPg } from '@prisma/adapter-pg';
 import { defaultRules } from '../src/shared/game/rules.js';
 import { defaultProgressionRules } from '../src/shared/game/progression.js';
 import { pendingItemMechanics } from '../src/shared/game/items.js';
-import { Prisma, PrismaClient } from '../src/generated/prisma/client.js';
+import { Prisma, PrismaClient } from '@prisma/client';
 
 function jsonValue(value: unknown): Prisma.InputJsonValue {
   return JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;

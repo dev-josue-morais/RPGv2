@@ -11,7 +11,7 @@ import {
   MemoryGameRepository,
   type CampaignRosterView,
 } from './repository.js';
-import { Prisma } from '../../generated/prisma/client.js';
+import { Prisma } from '@prisma/client';
 
 const validCharacter = {
   name: 'Ayla',

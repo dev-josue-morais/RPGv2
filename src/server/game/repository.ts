@@ -36,7 +36,7 @@ import {
 import { validateGameRules } from './rules-validation.js';
 import { defaultSurvivalRules, normalizeSurvivalRules, type SurvivalRules } from '../../shared/game/survival.js';
 import { defaultProgressionRules, normalizeProgressionRules, levelForExperience, progressionPointsBetween, type ProgressionRules } from '../../shared/game/progression.js';
-import { Prisma, PrismaClient } from '../../generated/prisma/client.js';
+import { Prisma, PrismaClient } from '@prisma/client';
 import {
   getPhysicalSlotClaims,
   pendingItemMechanics,
@@ -3049,8 +3049,8 @@ export class PrismaGameRepository implements GameRepository {
           category: source.category,
           name: source.name,
           description: source.description,
-          payload: source.payload,
-          mechanics: source.mechanics,
+          payload: jsonInput(source.payload),
+          mechanics: jsonInput(source.mechanics),
           sourceVersion: source.version,
         },
       });
@@ -3069,8 +3069,8 @@ export class PrismaGameRepository implements GameRepository {
           globalEntryId: source.id,
           globalSourceVersion: source.version,
           catalogCopyId: copy.id,
-          mechanics: source.mechanics,
-          properties: source.payload,
+          mechanics: jsonInput(source.mechanics),
+          properties: jsonInput(source.payload),
         },
       });
       return mapCampaignItem(item);
@@ -3117,7 +3117,7 @@ export class PrismaGameRepository implements GameRepository {
             itemType: entry.itemType ?? null,
             liquidDensityGramsPerLiter: entry.liquidDensityGramsPerLiter ?? null,
             mechanics: jsonInput(entry.mechanics === undefined
-              ? previous.mechanics
+              ? (previous?.mechanics ?? {})
               : validatedMechanics),
             version: { increment: 1 },
           },
@@ -3193,7 +3193,7 @@ export class PrismaGameRepository implements GameRepository {
       select: { progressionRules: true },
     });
     const global = await readPrismaGlobalProgressionRules(this.prisma);
-    return resolvePrismaCampaignProgression(campaign?.progressionRules, global);
+    return resolvePrismaCampaignProgression(campaign?.progressionRules ?? null, global);
   }
 
   async updateProgressionRules(campaignId: string, userId: string, rules: Partial<ProgressionRules>): Promise<ProgressionRules> {
@@ -5505,7 +5505,7 @@ export class PrismaGameRepository implements GameRepository {
         kind: string;
         campaignId: string | null;
         ruleSetId: string;
-        ownerId: string;
+        ownerId: string | null;
       }> = await transaction.combatant.findMany({
         where: { id: { in: characterIds } },
         select: { id: true, kind: true, campaignId: true, ruleSetId: true, ownerId: true },
@@ -6300,7 +6300,7 @@ export class PrismaGameRepository implements GameRepository {
     userId: string,
     now: Date,
   ): Promise<AcceptInviteResult> {
-    return this.prisma.$transaction(async (transaction: Prisma.TransactionClient) => {
+    return this.prisma.$transaction(async (transaction: Prisma.TransactionClient): Promise<AcceptInviteResult> => {
       const invite = await transaction.campaignInvite.findUnique({
         where: { tokenHash },
         include: { campaign: { select: { name: true } } },
@@ -6329,7 +6329,10 @@ export class PrismaGameRepository implements GameRepository {
         return { status: 'EXPIRED' };
       }
       if (invite.status !== 'PENDING') {
-        return { status: invite.status };
+        if (invite.status === 'USED' || invite.status === 'EXPIRED' || invite.status === 'CANCELLED') {
+          return { status: invite.status };
+        }
+        return { status: 'NOT_FOUND' };
       }
 
       const claimed = await transaction.campaignInvite.updateMany({
@@ -6341,7 +6344,11 @@ export class PrismaGameRepository implements GameRepository {
           where: { id: invite.id },
           select: { status: true },
         });
-        return { status: latest?.status ?? 'NOT_FOUND' };
+        const latestStatus = latest?.status;
+        if (latestStatus === 'USED' || latestStatus === 'EXPIRED' || latestStatus === 'CANCELLED') {
+          return { status: latestStatus };
+        }
+        return { status: 'NOT_FOUND' };
       }
 
       const participant = await transaction.campaignParticipant.upsert({
@@ -6416,6 +6423,7 @@ export class PrismaGameRepository implements GameRepository {
           include: {
             attributes: true,
             skills: true,
+            inventory: true,
             ruleSet: { include: ruleSetInclude },
           },
           orderBy: { createdAt: 'asc' },
@@ -8338,7 +8346,7 @@ function normalizeProgressionRulesForUpdate(
 }
 
 function matchesManualAward(
-  award: Pick<ExperienceAwardRecord, 'combatantId' | 'amount' | 'source' | 'sourceId' | 'reason'>,
+  award: { combatantId: string; amount: number; source: string; sourceId: string; reason: string },
   combatantId: string,
   amount: number,
   reason: string,

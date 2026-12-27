@@ -28,7 +28,7 @@ import {
 } from './game/repository.js';
 import { CampaignService } from './game/campaign-service.js';
 import { validateCharacterDraft } from '../shared/game/characters.js';
-import { Prisma } from '../generated/prisma/client.js';
+import { Prisma } from '@prisma/client';
 import { CampaignRealtime } from './game/realtime.js';
 import { CombatService } from './game/combat-service.js';
 
