@@ -56,4 +56,17 @@ BEGIN
   END IF;
 END $$;
 
+-- This reset intentionally removes roster assignments even in campaigns whose
+-- roster lock normally makes those assignments immutable.
+ALTER TABLE "campaign_character_assignments"
+  DISABLE TRIGGER "campaign_character_assignments_guard";
+
+DELETE FROM "campaign_character_assignments"
+WHERE "combatantId" IN (
+  SELECT "id" FROM "combatants" WHERE "kind" = 'PLAYER'
+);
+
 DELETE FROM "combatants" WHERE "kind" = 'PLAYER';
+
+ALTER TABLE "campaign_character_assignments"
+  ENABLE TRIGGER "campaign_character_assignments_guard";
