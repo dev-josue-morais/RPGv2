@@ -1100,7 +1100,7 @@ export default function AdventureGame({
             <>
               <h3>Regras econômicas da campanha</h3>
               <p>Deixe o percentual em branco para herdar o global. A capacidade não recebe fórmula padrão.</p>
-              <div className="campaign-item-form">
+              <div className="campaign-item-form campaign-economy-form">
                 <input
                   type="number"
                   min="0"
