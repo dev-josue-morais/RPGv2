@@ -7,8 +7,9 @@ import AuthGate from './AuthGate';
 import type { AuthUser } from './auth-client';
 import { apiFetch } from './auth-client';
 import AdminPanel from './AdminPanel';
+import CharacterManager from './CharacterManager';
 
-type AppScreen = 'home' | 'character' | 'lobby' | 'game' | 'admin';
+type AppScreen = 'home' | 'character' | 'characters' | 'lobby' | 'game' | 'admin';
 
 function BrandMark() {
   return (
@@ -134,6 +135,19 @@ function AuthenticatedApp({
     );
   }
 
+  if (screen === 'characters') {
+    return (
+      <CharacterManager
+        onBack={() => setScreen('home')}
+        onCreateCharacter={() => {
+          setReturnToGameAfterCharacter(false);
+          setScreen('character');
+        }}
+        onSignOut={onSignOut}
+      />
+    );
+  }
+
   if (screen === 'lobby') {
     return (
       <>
@@ -253,6 +267,15 @@ function AuthenticatedApp({
                 </span>
                 Criar personagem
                 <span className="soon-label">COMEÇAR</span>
+              </button>
+              <button
+                className="secondary-action"
+                type="button"
+                onClick={() => setScreen('characters')}
+              >
+                <span className="secondary-icon" aria-hidden="true">♟</span>
+                Minhas fichas
+                <span className="soon-label">GERENCIAR</span>
               </button>
               {isAdministrator && (
                 <button

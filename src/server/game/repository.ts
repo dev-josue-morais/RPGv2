@@ -531,6 +531,8 @@ export interface GameRepository {
   createCombatant(combatant: CombatantSheet, rules: GameRules, ownerId: string): Promise<CombatantSheet>;
   getCombatant(id: string, ownerId: string): Promise<CombatantSheet | undefined>;
   listAvailableCharacters(ownerId: string): Promise<CombatantSheet[]>;
+  listOwnedCharacters(ownerId: string): Promise<CombatantSheet[]>;
+  deleteOwnedCharacter(characterId: string, ownerId: string): Promise<boolean>;
   listAdventures(ownerId: string): Promise<AdventureListItem[]>;
   getAdventure(sessionId: string, ownerId: string): Promise<AdventureRepositoryResult | undefined>;
   createAdventure(input: CreateAdventureInput): Promise<AdventureRepositoryResult>;
@@ -809,6 +811,23 @@ export class MemoryGameRepository implements GameRepository {
         this.combatantOwners.get(combatant.id) === ownerId &&
         !this.characterCampaigns.has(combatant.id))
       .map((combatant) => structuredClone(combatant));
+  }
+
+  async listOwnedCharacters(ownerId: string): Promise<CombatantSheet[]> {
+    return [...this.combatants.values()]
+      .filter((combatant) =>
+        combatant.kind === 'PLAYER' &&
+        this.combatantOwners.get(combatant.id) === ownerId)
+      .map((combatant) => structuredClone(combatant));
+  }
+
+  async deleteOwnedCharacter(characterId: string, ownerId: string): Promise<boolean> {
+    if (this.combatantOwners.get(characterId) !== ownerId) return false;
+    this.combatants.delete(characterId);
+    this.combatantOwners.delete(characterId);
+    this.combatantRules.delete(characterId);
+    this.characterCampaigns.delete(characterId);
+    return true;
   }
 
   async listAdventures(ownerId: string): Promise<AdventureListItem[]> {
@@ -5263,6 +5282,28 @@ export class PrismaGameRepository implements GameRepository {
     });
 
     return records.map((record) => mapCombatant(record, mapRuleSet(record.ruleSet)));
+  }
+
+  async listOwnedCharacters(ownerId: string): Promise<CombatantSheet[]> {
+    const records: AvailableCharacterRecord[] = await this.prisma.combatant.findMany({
+      where: { ownerId, kind: 'PLAYER' },
+      include: {
+        attributes: true,
+        skills: true,
+        inventory: true,
+        ruleSet: { include: ruleSetInclude },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    return records.map((record) => mapCombatant(record, mapRuleSet(record.ruleSet)));
+  }
+
+  async deleteOwnedCharacter(characterId: string, ownerId: string): Promise<boolean> {
+    const result = await this.prisma.combatant.deleteMany({
+      where: { id: characterId, ownerId, kind: 'PLAYER' },
+    });
+    return result.count === 1;
   }
 
   async listAdventures(ownerId: string): Promise<AdventureListItem[]> {

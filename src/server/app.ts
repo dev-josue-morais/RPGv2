@@ -379,6 +379,24 @@ export function createApp(
     });
   });
 
+  app.get('/api/characters/manage', async (_request, response) => {
+    const ownerId = authenticatedUserId(response);
+    response.json({
+      characters: await repository.listOwnedCharacters(ownerId),
+      storageMode: repository.storageMode,
+    });
+  });
+
+  app.delete('/api/characters/:characterId', async (request, response) => {
+    const ownerId = authenticatedUserId(response);
+    const deleted = await repository.deleteOwnedCharacter(request.params.characterId, ownerId);
+    if (!deleted) {
+      response.status(404).json({ error: 'Ficha não encontrada.' });
+      return;
+    }
+    response.status(204).send();
+  });
+
   app.get('/api/adventures', async (_request, response) => {
     const ownerId = authenticatedUserId(response);
     response.json({
