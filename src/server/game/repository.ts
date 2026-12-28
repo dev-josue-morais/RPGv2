@@ -825,6 +825,9 @@ export class MemoryGameRepository implements GameRepository {
 
   async deleteOwnedCharacter(characterId: string, ownerId: string): Promise<boolean> {
     if (this.combatantOwners.get(characterId) !== ownerId) return false;
+    if (this.characterCampaigns.has(characterId)) {
+      throw new CampaignAccessError('Esta ficha está sendo usada em uma campanha e não pode ser excluída.', 409);
+    }
     this.combatants.delete(characterId);
     this.combatantOwners.delete(characterId);
     this.combatantRules.delete(characterId);
@@ -1780,7 +1783,9 @@ export class MemoryGameRepository implements GameRepository {
   async listCopyableGlobalCatalog(campaignId: string, userId: string, category?: string): Promise<GlobalCatalogEntryView[]> {
     this.requireMemoryMember(campaignId, userId);
     const entries = [...this.globalCatalog.values()].flat().filter((entry) =>
-      entry.isActive && (!category || entry.category === category),
+      entry.isActive &&
+      entry.category !== 'EXP e progressão' &&
+      (!category || entry.category === category),
     );
     return structuredClone(entries);
   }
@@ -1789,6 +1794,9 @@ export class MemoryGameRepository implements GameRepository {
     this.requireMemoryLeader(campaignId, userId);
     const entry = [...this.globalCatalog.values()].flat().find((candidate) => candidate.id === entryId && candidate.isActive);
     if (!entry) throw new CampaignAccessError('O conteúdo global não está disponível.', 404);
+    if (entry.category === 'EXP e progressão') {
+      throw new CampaignAccessError('As regras de progressão são aplicadas automaticamente à campanha.', 409);
+    }
     const items = this.campaignItems.get(campaignId) ?? [];
     if (items.some((item) => item.name === entry.name)) throw new CampaignAccessError('Já existe um item com este nome na campanha.', 409);
     const copyId = randomUUID();
@@ -3072,7 +3080,11 @@ export class PrismaGameRepository implements GameRepository {
     });
     if (participant?.status !== 'ACTIVE') throw new CampaignAccessError('Você não participa desta campanha.', 404);
     const entries = await this.prisma.globalCatalogEntry.findMany({
-      where: { isActive: true, ...(category ? { category } : {}) },
+      where: category
+        ? category === 'EXP e progressão'
+          ? { isActive: true, id: '__NO_PROGRESSION_CATEGORY__' }
+          : { isActive: true, category }
+        : { isActive: true, category: { not: 'EXP e progressão' } },
       orderBy: [{ category: 'asc' }, { name: 'asc' }],
     });
     return entries.map((entry: Parameters<typeof mapGlobalCatalogEntry>[0]) =>
@@ -3093,6 +3105,9 @@ export class PrismaGameRepository implements GameRepository {
         where: { id: entryId, isActive: true },
       });
       if (!source) throw new CampaignAccessError('O conteúdo global não está disponível.', 404);
+      if (source.category === 'EXP e progressão') {
+        throw new CampaignAccessError('As regras de progressão são aplicadas automaticamente à campanha.', 409);
+      }
       const existing = await transaction.campaignItem.findFirst({
         where: { campaignId, globalEntryId: source.id },
       });
@@ -5336,6 +5351,14 @@ export class PrismaGameRepository implements GameRepository {
   }
 
   async deleteOwnedCharacter(characterId: string, ownerId: string): Promise<boolean> {
+    const character = await this.prisma.combatant.findFirst({
+      where: { id: characterId, ownerId, kind: 'PLAYER' },
+      select: { campaignId: true },
+    });
+    if (!character) return false;
+    if (character.campaignId !== null) {
+      throw new CampaignAccessError('Esta ficha está sendo usada em uma campanha e não pode ser excluída.', 409);
+    }
     const result = await this.prisma.combatant.deleteMany({
       where: { id: characterId, ownerId, kind: 'PLAYER' },
     });

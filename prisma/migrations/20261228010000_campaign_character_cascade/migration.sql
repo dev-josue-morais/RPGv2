@@ -23,22 +23,26 @@ BEFORE DELETE ON "campaigns"
 FOR EACH ROW
 EXECUTE FUNCTION public."mark_campaign_delete_for_character_cascade"();
 
-CREATE OR REPLACE FUNCTION public."mark_combatant_delete_for_character_cascade"()
+CREATE OR REPLACE FUNCTION public."guard_active_character_delete"()
 RETURNS TRIGGER
 LANGUAGE plpgsql
 AS $function$
 BEGIN
-  PERFORM set_config('rpg.combatant_delete', 'true', true);
+  IF OLD."campaignId" IS NOT NULL
+     AND coalesce(current_setting('rpg.campaign_delete', true), '') <> 'true' THEN
+    RAISE EXCEPTION 'Character is assigned to an active campaign and cannot be deleted.'
+      USING ERRCODE = '23514';
+  END IF;
   RETURN OLD;
 END
 $function$;
 
-DROP TRIGGER IF EXISTS "combatants_mark_delete_for_character_cascade"
+DROP TRIGGER IF EXISTS "combatants_guard_active_character_delete"
   ON "combatants";
-CREATE TRIGGER "combatants_mark_delete_for_character_cascade"
+CREATE TRIGGER "combatants_guard_active_character_delete"
 BEFORE DELETE ON "combatants"
 FOR EACH ROW
-EXECUTE FUNCTION public."mark_combatant_delete_for_character_cascade"();
+EXECUTE FUNCTION public."guard_active_character_delete"();
 
 CREATE OR REPLACE FUNCTION public."guard_campaign_character_assignment"()
 RETURNS TRIGGER
@@ -52,10 +56,7 @@ DECLARE
   participant_status "CampaignParticipantStatus";
 BEGIN
   IF TG_OP = 'DELETE'
-     AND (
-       coalesce(current_setting('rpg.campaign_delete', true), '') = 'true'
-       OR coalesce(current_setting('rpg.combatant_delete', true), '') = 'true'
-     ) THEN
+     AND coalesce(current_setting('rpg.campaign_delete', true), '') = 'true' THEN
     RETURN OLD;
   END IF;
 

@@ -389,7 +389,16 @@ export function createApp(
 
   app.delete('/api/characters/:characterId', async (request, response) => {
     const ownerId = authenticatedUserId(response);
-    const deleted = await repository.deleteOwnedCharacter(request.params.characterId, ownerId);
+    let deleted: boolean;
+    try {
+      deleted = await repository.deleteOwnedCharacter(request.params.characterId, ownerId);
+    } catch (error) {
+      if (error instanceof CampaignAccessError) {
+        response.status(error.statusCode).json({ error: error.message });
+        return;
+      }
+      throw error;
+    }
     if (!deleted) {
       response.status(404).json({ error: 'Ficha não encontrada.' });
       return;

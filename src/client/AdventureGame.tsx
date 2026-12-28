@@ -425,7 +425,7 @@ export default function AdventureGame({
         `/api/campaigns/${encodeURIComponent(adventure.campaign.id)}/catalog`,
       );
       const body = await readResponse<{ entries: GlobalCatalogCopyEntry[] }>(response);
-      setCopyableCatalog(body.entries);
+      setCopyableCatalog(body.entries.filter((entry) => entry.category !== 'EXP e progressão'));
     } catch (catalogError) {
       setMemberError(catalogError instanceof Error ? catalogError.message : 'Não foi possível carregar o catálogo global.');
     }
@@ -1230,7 +1230,7 @@ export default function AdventureGame({
             </div>
             {copyableCatalog.length > 0 && (
               <div className="campaign-item-list">
-                <h3>Copiar do catálogo global</h3>
+                <h3>Copiar itens do catálogo global</h3>
                 {copyableCatalog.map((entry) => (
                   <div key={entry.id}>
                     <strong>{entry.name}</strong>
