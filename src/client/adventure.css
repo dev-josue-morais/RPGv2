@@ -448,6 +448,20 @@
   white-space: nowrap;
 }
 
+.adventure-list-item--ended {
+  grid-template-columns: 38px minmax(0, 1fr) auto;
+  cursor: default;
+}
+
+.adventure-ended-delete {
+  border: 1px solid #a84d43;
+  border-radius: 5px;
+  padding: 7px 10px;
+  background: transparent;
+  color: #8f3d35;
+  cursor: pointer;
+}
+
 .lobby-avatar,
 .game-avatar,
 .message-avatar {

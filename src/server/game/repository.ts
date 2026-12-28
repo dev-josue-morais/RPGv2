@@ -497,6 +497,7 @@ interface AvailableCharacterRecord extends AdventureCombatantRecord {
 
 interface AdventureListRecord {
   id: string;
+  campaignId: string;
   theme: string;
   status: 'ACTIVE' | 'ENDED';
   updatedAt: Date;
@@ -533,6 +534,7 @@ export interface GameRepository {
   listAvailableCharacters(ownerId: string): Promise<CombatantSheet[]>;
   listOwnedCharacters(ownerId: string): Promise<CombatantSheet[]>;
   deleteOwnedCharacter(characterId: string, ownerId: string): Promise<boolean>;
+  deleteCampaign(campaignId: string, ownerId: string): Promise<void>;
   listAdventures(ownerId: string): Promise<AdventureListItem[]>;
   getAdventure(sessionId: string, ownerId: string): Promise<AdventureRepositoryResult | undefined>;
   createAdventure(input: CreateAdventureInput): Promise<AdventureRepositoryResult>;
@@ -830,12 +832,46 @@ export class MemoryGameRepository implements GameRepository {
     return true;
   }
 
+  async deleteCampaign(campaignId: string, ownerId: string): Promise<void> {
+    const participant = this.campaignParticipants.get(campaignId)?.get(ownerId);
+    if (!participant || participant.status !== 'ACTIVE' || participant.role !== 'LEADER') {
+      throw new CampaignAccessError('Somente o líder pode excluir esta campanha.', 403);
+    }
+    const campaignAdventures = [...this.adventures.values()].filter(
+      ({ state }) => state.campaign.id === campaignId,
+    );
+    if (campaignAdventures.length === 0 || campaignAdventures.some(
+      ({ state }) => state.session.status === 'ACTIVE',
+    )) {
+      throw new CampaignAccessError('Somente campanhas encerradas podem ser excluídas.', 409);
+    }
+    const campaignCharacterIds = new Set(
+      campaignAdventures.flatMap(({ state }) =>
+        state.combatants
+          .filter((combatant) => combatant.kind === 'PLAYER')
+          .map((combatant) => combatant.id)),
+    );
+    for (const characterId of campaignCharacterIds) {
+      this.combatants.delete(characterId);
+      this.combatantOwners.delete(characterId);
+      this.combatantRules.delete(characterId);
+      this.characterCampaigns.delete(characterId);
+    }
+    for (const [sessionId] of [...this.adventures].filter(([, adventure]) =>
+      adventure.state.campaign.id === campaignId)) {
+      this.adventures.delete(sessionId);
+    }
+    this.campaignParticipants.delete(campaignId);
+    this.campaignNames.delete(campaignId);
+    this.campaignCharacterAssignments.delete(campaignId);
+    this.campaignRosterLocks.delete(campaignId);
+  }
+
   async listAdventures(ownerId: string): Promise<AdventureListItem[]> {
     return [...this.adventures.values()]
-      .filter(({ state }) =>
-        state.session.status === 'ACTIVE' &&
-        this.hasActiveParticipant(state.campaign.id, ownerId))
+      .filter(({ state }) => this.hasActiveParticipant(state.campaign.id, ownerId))
       .map(({ state }) => ({
+        campaignId: state.campaign.id,
         sessionId: state.session.id,
         campaignName: state.campaign.name,
         theme: state.session.theme,
@@ -2184,7 +2220,7 @@ export class MemoryGameRepository implements GameRepository {
     }
     result.state.session.status = 'ENDED';
     result.state.session.updatedAt = new Date().toISOString();
-    this.adventures.set(sessionId, structuredClone(result));
+    await this.deleteCampaign(result.state.campaign.id, ownerId);
   }
 
   async getActionRequest(
@@ -5306,10 +5342,30 @@ export class PrismaGameRepository implements GameRepository {
     return result.count === 1;
   }
 
+  async deleteCampaign(campaignId: string, ownerId: string): Promise<void> {
+    const participant = await this.prisma.campaignParticipant.findUnique({
+      where: { campaignId_userId: { campaignId, userId: ownerId } },
+      select: { role: true, status: true },
+    });
+    if (!participant || participant.status !== 'ACTIVE' || participant.role !== 'LEADER') {
+      throw new CampaignAccessError('Somente o líder pode excluir esta campanha.', 403);
+    }
+    const sessions = await this.prisma.adventureSession.findMany({
+      where: { campaignId },
+      select: { status: true },
+    });
+    if (
+      sessions.length === 0 ||
+      sessions.some((session) => session.status === 'ACTIVE')
+    ) {
+      throw new CampaignAccessError('Somente campanhas encerradas podem ser excluídas.', 409);
+    }
+    await this.prisma.campaign.delete({ where: { id: campaignId } });
+  }
+
   async listAdventures(ownerId: string): Promise<AdventureListItem[]> {
     const records: AdventureListRecord[] = await this.prisma.adventureSession.findMany({
       where: {
-        status: 'ACTIVE',
         campaign: {
           participants: { some: { userId: ownerId, status: 'ACTIVE' } },
         },
@@ -5331,6 +5387,7 @@ export class PrismaGameRepository implements GameRepository {
       const character = record.campaign.combatants[0];
       return character
         ? [{
+            campaignId: record.campaignId,
             sessionId: record.id,
             campaignName: record.campaign.name,
             theme: record.theme,
@@ -6689,6 +6746,14 @@ export class PrismaGameRepository implements GameRepository {
     if (result.count !== 1) {
       throw new CampaignAccessError('A aventura não está ativa ou não foi encontrada.', 409);
     }
+    const session = await this.prisma.adventureSession.findUnique({
+      where: { id: sessionId },
+      select: { campaignId: true },
+    });
+    if (!session) {
+      throw new CampaignAccessError('A aventura não foi encontrada.', 404);
+    }
+    await this.deleteCampaign(session.campaignId, ownerId);
   }
 
   private loadAdventure(

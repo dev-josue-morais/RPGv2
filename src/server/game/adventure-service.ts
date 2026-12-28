@@ -398,7 +398,10 @@ export class AdventureService {
       throw new AdventureRequestError('Esta aventura já foi encerrada.', 409);
     }
     await this.repository.endAdventure(sessionId, ownerId);
-    return this.getAdventure(sessionId, ownerId);
+    const endedState = structuredClone(adventure.state);
+    endedState.session.status = 'ENDED';
+    endedState.session.updatedAt = new Date().toISOString();
+    return endedState;
   }
 }
 

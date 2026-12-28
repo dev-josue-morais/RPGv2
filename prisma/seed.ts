@@ -19,9 +19,13 @@ const prisma = new PrismaClient({
 });
 
 async function seedDefaultRules(): Promise<void> {
-  const ruleSet = await prisma.ruleSet.upsert({
+  let ruleSet = await prisma.ruleSet.findUnique({
     where: { slug: defaultRules.slug },
-    create: {
+  });
+
+  if (!ruleSet) {
+    ruleSet = await prisma.ruleSet.create({
+      data: {
       id: defaultRules.id,
       slug: defaultRules.slug,
       name: defaultRules.name,
@@ -39,9 +43,9 @@ async function seedDefaultRules(): Promise<void> {
       initiativeAttributeCode: defaultRules.initiativeAttributeCode,
       initiativeSkillCode: defaultRules.initiativeSkillCode,
       criticalMargin: defaultRules.criticalMargin,
-    },
-    update: {},
-  });
+      },
+    });
+  }
 
   await prisma.ruleSetAttribute.createMany({
     data: defaultRules.attributes.map((attribute) => ({
@@ -75,43 +79,56 @@ async function seedDefaultRules(): Promise<void> {
     skipDuplicates: true,
   });
 
-  await prisma.globalCatalogEntry.upsert({
-    where: { category_slug: { category: 'EXP e progressão', slug: 'limites-exp-acumulados' } },
-    create: {
-      category: 'EXP e progressão',
-      slug: 'limites-exp-acumulados',
-      name: 'Limites acumulados de EXP',
-      description: 'Limites acumulados que acionam a subida de nível.',
-      payload: {
-        experienceThresholds: [...defaultProgressionRules.experienceThresholds],
-        skillPurchaseCost: defaultProgressionRules.skillPurchaseCost,
-      },
-      mechanics: jsonValue(pendingItemMechanics),
-      version: 1,
-      isActive: true,
-    },
-    update: {},
-  });
-  await Promise.all(defaultProgressionRules.attributeLimits.map((limit) =>
-    prisma.globalCatalogEntry.upsert({
-      where: {
-        category_slug: {
-          category: 'EXP e progressão',
-          slug: `limite-niveis-${limit.levelFrom}-${limit.levelTo}`,
-        },
-      },
-      create: {
+  const accumulatedProgressionEntry = await prisma.globalCatalogEntry.findUnique({
+    where: {
+      category_slug: {
         category: 'EXP e progressão',
-        slug: `limite-niveis-${limit.levelFrom}-${limit.levelTo}`,
-        name: `Limite dos níveis ${limit.levelFrom}–${limit.levelTo}`,
-        description: `Limite de atributos: ${limit.limit}.`,
-        payload: limit,
+        slug: 'limites-exp-acumulados',
+      },
+    },
+  });
+  if (!accumulatedProgressionEntry) {
+    await prisma.globalCatalogEntry.create({
+      data: {
+        category: 'EXP e progressão',
+        slug: 'limites-exp-acumulados',
+        name: 'Limites acumulados de EXP',
+        description: 'Limites acumulados que acionam a subida de nível.',
+        payload: {
+          experienceThresholds: [...defaultProgressionRules.experienceThresholds],
+          skillPurchaseCost: defaultProgressionRules.skillPurchaseCost,
+        },
         mechanics: jsonValue(pendingItemMechanics),
         version: 1,
         isActive: true,
       },
-      update: {},
-    }),
+    });
+  }
+  await Promise.all(defaultProgressionRules.attributeLimits.map((limit) =>
+    (async () => {
+      const slug = `limite-niveis-${limit.levelFrom}-${limit.levelTo}`;
+      const existing = await prisma.globalCatalogEntry.findUnique({
+        where: {
+          category_slug: {
+            category: 'EXP e progressão',
+            slug,
+          },
+        },
+      });
+      if (existing) return;
+      await prisma.globalCatalogEntry.create({
+        data: {
+          category: 'EXP e progressão',
+          slug,
+          name: `Limite dos níveis ${limit.levelFrom}–${limit.levelTo}`,
+          description: `Limite de atributos: ${limit.limit}.`,
+          payload: limit,
+          mechanics: jsonValue(pendingItemMechanics),
+          version: 1,
+          isActive: true,
+        },
+      });
+    })(),
   ));
 
   console.log(`Regras padrão prontas: ${ruleSet.slug}`);

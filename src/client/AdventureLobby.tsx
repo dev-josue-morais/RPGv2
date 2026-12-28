@@ -115,6 +115,28 @@ export default function AdventureLobby({
     }
   }
 
+  async function deleteCampaign(adventure: AdventureListItem): Promise<void> {
+    if (!window.confirm(`Excluir permanentemente a campanha "${adventure.campaignName}" e suas fichas vinculadas?`)) {
+      return;
+    }
+    setError(undefined);
+    try {
+      const response = await apiFetch(`/api/campaigns/${encodeURIComponent(adventure.campaignId)}`, {
+        method: 'DELETE',
+      });
+      if (!response.ok) {
+        const body = await response.json() as { error?: string };
+        throw new Error(body.error ?? 'Não foi possível excluir a campanha.');
+      }
+      await loadLobby();
+    } catch (deleteError) {
+      setError(deleteError instanceof Error ? deleteError.message : 'Não foi possível excluir a campanha.');
+    }
+  }
+
+  const activeAdventures = adventures.filter((adventure) => adventure.status === 'ACTIVE');
+  const endedAdventures = adventures.filter((adventure) => adventure.status === 'ENDED');
+
   return (
     <main className="adventure-shell">
       <header className="adventure-header">
@@ -256,11 +278,11 @@ export default function AdventureLobby({
             <section className="lobby-card">
               <span className="adventure-step-label">AVENTURAS ATIVAS</span>
               <h2>Continue de onde parou</h2>
-              {adventures.length === 0 ? (
+              {activeAdventures.length === 0 ? (
                 <p className="lobby-empty">Suas aventuras em andamento aparecerão aqui.</p>
               ) : (
                 <div className="adventure-list">
-                  {adventures.map((adventure) => (
+                  {activeAdventures.map((adventure) => (
                     <button
                       className="adventure-list-item"
                       key={adventure.sessionId}
@@ -280,10 +302,36 @@ export default function AdventureLobby({
                 </div>
               )}
             </section>
+            {endedAdventures.length > 0 && (
+              <section className="lobby-card">
+                <span className="adventure-step-label">CAMPANHAS ENCERRADAS</span>
+                <h2>Histórico</h2>
+                <div className="adventure-list">
+                  {endedAdventures.map((adventure) => (
+                    <div className="adventure-list-item adventure-list-item--ended" key={adventure.sessionId}>
+                      <span className="lobby-avatar" aria-hidden="true">
+                        {adventure.characterName.slice(0, 1).toLocaleUpperCase()}
+                      </span>
+                      <span>
+                        <strong>{adventure.campaignName}</strong>
+                        <small>{adventure.characterName} · {adventure.theme}</small>
+                      </span>
+                      <button
+                        className="adventure-ended-delete"
+                        type="button"
+                        onClick={() => void deleteCampaign(adventure)}
+                      >
+                        Excluir
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
           </div>
         )}
 
-        {mode === 'continue' && !loading && adventures.length === 0 && (
+        {mode === 'continue' && !loading && activeAdventures.length === 0 && endedAdventures.length === 0 && (
           <button
             className="adventure-link"
             type="button"

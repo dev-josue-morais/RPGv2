@@ -174,6 +174,7 @@ export interface MoneyMovement {
 }
 
 export interface AdventureListItem {
+  campaignId: string;
   sessionId: string;
   campaignName: string;
   theme: string;

@@ -100,6 +100,11 @@ export class CampaignService {
     return roster;
   }
 
+  async deleteCampaign(campaignId: string, userId: string): Promise<void> {
+    await this.requireLeader(campaignId, userId);
+    await this.repository.deleteCampaign(campaignId, userId);
+  }
+
   async attachCharacter(
     campaignId: string,
     characterId: string,

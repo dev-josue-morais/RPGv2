@@ -405,6 +405,14 @@ export function createApp(
     });
   });
 
+  app.delete('/api/campaigns/:campaignId', async (request, response) => {
+    await campaigns.deleteCampaign(
+      request.params.campaignId,
+      authenticatedUserId(response),
+    );
+    response.status(204).send();
+  });
+
   app.get('/api/campaigns/:campaignId/participants', async (request, response) => {
     response.json({
       participants: await campaigns.listParticipants(
