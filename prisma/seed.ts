@@ -2,6 +2,9 @@ import { PrismaPg } from '@prisma/adapter-pg';
 import { defaultRules } from '../src/shared/game/rules.js';
 import { defaultProgressionRules } from '../src/shared/game/progression.js';
 import { pendingItemMechanics } from '../src/shared/game/items.js';
+import { initialWeaponCatalog } from '../src/shared/game/initial-weapons.js';
+import { initialBasicCatalog } from '../src/shared/game/initial-basic-items.js';
+import { initialAbilityCatalog } from '../src/shared/game/initial-abilities.js';
 import { Prisma, PrismaClient } from '@prisma/client';
 
 function jsonValue(value: unknown): Prisma.InputJsonValue {
@@ -134,7 +137,115 @@ async function seedDefaultRules(): Promise<void> {
   console.log(`Regras padrão prontas: ${ruleSet.slug}`);
 }
 
+async function seedInitialWeaponCatalog(): Promise<void> {
+  await Promise.all(initialWeaponCatalog.map(async (weapon) =>
+    (async () => {
+      const existing = await prisma.globalCatalogEntry.findUnique({
+        where: {
+          category_slug: {
+            category: weapon.category,
+            slug: weapon.slug,
+          },
+        },
+      });
+      if (existing) return;
+      await prisma.globalCatalogEntry.create({
+        data: {
+          category: weapon.category,
+          slug: weapon.slug,
+          name: weapon.name,
+          description: weapon.description,
+          payload: {},
+          mechanics: jsonValue(weapon.mechanics),
+          version: 1,
+          isActive: weapon.isActive,
+          weightGrams: weapon.weightGrams,
+          basePriceBronze: BigInt(weapon.basePriceBronze),
+          sellPercent: weapon.sellPercent,
+          maxStack: weapon.maxStack,
+          itemType: weapon.itemType,
+        },
+      });
+    })(),
+  ));
+  console.log(`Catálogo inicial de armas pronto: ${initialWeaponCatalog.length} itens`);
+}
+
+async function seedInitialBasicCatalog(): Promise<void> {
+  await Promise.all(initialBasicCatalog.map(async (item) => {
+    const existing = await prisma.globalCatalogEntry.findUnique({
+      where: {
+        category_slug: {
+          category: item.category,
+          slug: item.slug,
+        },
+      },
+    });
+    if (existing) return;
+    await prisma.globalCatalogEntry.create({
+      data: {
+        category: item.category,
+        slug: item.slug,
+        name: item.name,
+        description: item.description,
+        payload: jsonValue(item.payload),
+        mechanics: jsonValue(item.mechanics),
+        version: 1,
+        isActive: item.isActive,
+        weightGrams: item.weightGrams,
+        basePriceBronze: BigInt(item.basePriceBronze),
+        sellPercent: item.sellPercent,
+        maxStack: item.maxStack,
+        itemType: item.itemType,
+      },
+    });
+  }));
+  console.log(`Catálogo inicial básico pronto: ${initialBasicCatalog.length} itens`);
+}
+
+async function seedInitialAbilityCatalog(): Promise<void> {
+  await Promise.all(initialAbilityCatalog.map(async (ability) => {
+    const existing = await prisma.globalCatalogEntry.findUnique({
+      where: {
+        category_slug: {
+          category: ability.catalogCategory,
+          slug: ability.slug,
+        },
+      },
+    });
+    if (existing) return;
+    await prisma.globalCatalogEntry.create({
+      data: {
+        category: ability.catalogCategory,
+        slug: ability.slug,
+        name: ability.name,
+        description: ability.description,
+        payload: jsonValue({
+          kind: ability.kind,
+          category: ability.category,
+          catalogCategory: ability.catalogCategory,
+          activation: ability.activation,
+          target: ability.target,
+          range: ability.range,
+          duration: ability.duration,
+          effect: ability.effect,
+          cost: ability.cost,
+          requirements: ability.requirements,
+          serverExecution: ability.serverExecution,
+        }),
+        mechanics: jsonValue(ability.mechanics),
+        version: 1,
+        isActive: ability.isActive,
+      },
+    });
+  }));
+  console.log(`Catálogo inicial de magias e poderes pronto: ${initialAbilityCatalog.length} habilidades`);
+}
+
 seedDefaultRules()
+  .then(seedInitialWeaponCatalog)
+  .then(seedInitialBasicCatalog)
+  .then(seedInitialAbilityCatalog)
   .catch((error: unknown) => {
     console.error('Falha ao carregar as regras padrão.', error);
     process.exitCode = 1;

@@ -50,37 +50,9 @@ interface GlobalCatalogCopyEntry {
   itemType?: string;
 }
 
-function survivalState(value: number, rules: AdventureState['survivalRules']) {
-  if (value <= rules.criticalThreshold) return { label: 'Crítico', color: '#b94a48' };
-  if (value <= rules.attentionThreshold) return { label: 'Necessidade elevada', color: '#d18a34' };
-  if (value <= 80) return { label: 'Atenção', color: '#c9a33a' };
-  return { label: 'Saudável', color: '#5f8157' };
-}
-
 function formatBronzeDisplay(amount: string): string {
   const coins = coinsFromBronze(BigInt(amount));
   return `${coins.diamond} diam. · ${coins.gold} ouro · ${coins.silver} prata · ${coins.bronze} bronze`;
-}
-
-function SurvivalPie({ label, value, rules }: {
-  label: string;
-  value: number;
-  rules: AdventureState['survivalRules'];
-}) {
-  const percent = Math.max(0, Math.min(100, Math.round(value)));
-  const state = survivalState(percent, rules);
-  return (
-    <div className="survival-indicator" role="img" aria-label={`${label}: ${percent}%, ${state.label}`}>
-      <div
-        className="survival-pie"
-        style={{ background: `conic-gradient(${state.color} ${percent}%, #e6e0d3 ${percent}% 100%)` }}
-      >
-        <span>{percent}%</span>
-      </div>
-      <strong>{label}</strong>
-      <small>{state.label}</small>
-    </div>
-  );
 }
 
 interface AdventureGameProps {
@@ -1530,11 +1502,6 @@ export default function AdventureGame({
               </div>
               {panel === 'sheet' ? (
                 <>
-                  <div className="survival-indicators">
-                    <SurvivalPie label="Fome" value={activeCharacter.hunger ?? 100} rules={adventure.survivalRules} />
-                    <SurvivalPie label="Sede" value={activeCharacter.thirst ?? 100} rules={adventure.survivalRules} />
-                  </div>
-                  <p className="adventure-clock">Relógio da aventura: {adventure.clock.gameMinutes} minutos</p>
                   <div className="progression-summary" role="group" aria-label="Progressão do personagem">
                     <strong>Nível {activeCharacter.level}</strong>
                     <span>EXP acumulada: {activeCharacter.experience ?? 0}</span>
@@ -1792,10 +1759,6 @@ export default function AdventureGame({
                       <p>
                         Nível {character.level} · Defesa {character.defense} · HP {character.currentHp}/{character.maxHp}
                       </p>
-                      <div className="survival-indicators survival-indicators-small">
-                        <SurvivalPie label="Fome" value={character.hunger ?? 100} rules={adventure.survivalRules} />
-                        <SurvivalPie label="Sede" value={character.thirst ?? 100} rules={adventure.survivalRules} />
-                      </div>
                       <div className="roster-stat-grid">
                         {adventure.rules.attributes.map((attribute) => (
                           <span key={attribute.code}>

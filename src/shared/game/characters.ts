@@ -30,8 +30,6 @@ export interface CombatantSheet {
   currentHp: number;
   maxHp: number;
   defense: number;
-  hunger?: number;
-  thirst?: number;
   experience?: number;
   advancementPoints?: number;
   /** @deprecated Legacy unshared attribute-purchase balance. */

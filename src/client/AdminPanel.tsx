@@ -70,7 +70,6 @@ const categories = [
   'NPCs',
   'Monstros',
   'Alimentos e bebidas',
-  'Receitas e sobrevivência',
   'Economia',
 ];
 const itemKindOptions: ItemKind[] = [

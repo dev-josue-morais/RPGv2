@@ -297,10 +297,14 @@ export class AdventureService {
     }
     adventure.state.character = activeCharacter;
     adventure.state.inventory = adventure.state.combatantInventories[activeCombatantId] ?? [];
+    const creatureLibrary = await this.repository.listCampaignCreatures(
+      adventure.state.campaign.id,
+      ownerId,
+    );
 
     const { plan, newCombatant, inventoryChanges } = await completeValidated(
       this.ai,
-      buildActionPrompt(adventure, playerAction, participantCombatantIds),
+      buildActionPrompt(adventure, playerAction, participantCombatantIds, creatureLibrary),
       (response) => {
         const plan = parseAdventurePlan(response, true);
         const newCombatant = makeCombatant(
@@ -465,6 +469,8 @@ function buildOpeningPrompt(
           'Do not invent dice results or modify the player character.',
           'If creating a combatant, use only attribute and skill codes and ranges supplied in rules.',
           'Creature details are campaign-scoped. Reference only active item IDs in campaignItems; never create catalog items.',
+          'Consult campaignCreatureLibrary before creating a creature. Reuse a suitable existing NPC or monster by referring to its library ID through the existing instantiation flow instead of inventing a duplicate.',
+          'Create a combatant only when no suitable existing library entry fits the story; the server will persist it in the campaign creature library.',
           'Any omitted creature property is stored as PENDING. Never replace unknown mechanical data with zero or a guessed value.',
           'Use only supported natural attack dice expressions. Weapon attacks must reference configured campaign catalog weapons.',
           'Creature XP and loot are configuration only; never grant rewards directly.',
@@ -479,6 +485,7 @@ function buildActionPrompt(
   adventure: AdventureRepositoryResult,
   playerAction: string,
   participantCombatantIds: string[] = [adventure.state.character.id],
+  creatureLibrary: CampaignCreatureLibraryEntry[] = [],
 ): AiMessage[] {
   const { state, rules } = adventure;
   const messages = state.messages.slice(-recentMessageLimit).map((message) => ({
@@ -503,6 +510,14 @@ function buildActionPrompt(
       })),
     inventory: state.inventory,
     campaignItems: state.campaignItems,
+    campaignCreatureLibrary: creatureLibrary.map((entry) => ({
+      id: entry.id,
+      name: entry.name,
+      kind: entry.kind,
+      currentVersion: entry.currentVersion,
+      source: entry.source,
+      snapshot: entry.snapshot,
+    })),
     currencyName: state.currencyName,
     wallet: state.wallets[state.character.id],
     recentEvents: state.events.slice(-eventContextLimit).map((event) => ({

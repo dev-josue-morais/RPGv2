@@ -12,6 +12,55 @@ import {
   parseItemMechanics,
   validateEquipmentSlots,
 } from './item-validation.js';
+import { initialWeaponCatalog } from '../../shared/game/initial-weapons.js';
+import { initialBasicCatalog } from '../../shared/game/initial-basic-items.js';
+import { initialAbilityCatalog, initialPowerCatalog, initialSpellCatalog } from '../../shared/game/initial-abilities.js';
+
+test('initial weapon catalog contains 28 valid weapon entries', () => {
+  assert.equal(initialWeaponCatalog.length, 28);
+  const names = new Set<string>();
+  for (const entry of initialWeaponCatalog) {
+    assert.equal(entry.itemType, 'WEAPON');
+    assert.ok(entry.description.trim());
+    assert.ok(!names.has(entry.name));
+    names.add(entry.name);
+    assert.deepEqual(parseItemMechanics(entry.mechanics), entry.mechanics);
+    assert.equal(entry.mechanics.kind.status, 'CONFIGURED');
+    assert.equal(entry.mechanics.category.status, 'CONFIGURED');
+  }
+});
+
+test('initial basic catalog contains 60 valid entries and compatible ammunition', () => {
+  assert.equal(initialBasicCatalog.length, 60);
+  const names = new Set<string>();
+  for (const entry of initialBasicCatalog) {
+    assert.ok(entry.description.trim());
+    assert.ok(!names.has(entry.name));
+    names.add(entry.name);
+    assert.deepEqual(parseItemMechanics(entry.mechanics), entry.mechanics);
+  }
+  const arrows = initialBasicCatalog.find((entry) => entry.name === 'Flechas');
+  const bolts = initialBasicCatalog.find((entry) => entry.name === 'Virotes');
+  assert.equal(arrows?.mechanics.ammunition.status, 'CONFIGURED');
+  assert.equal(bolts?.mechanics.ammunition.status, 'CONFIGURED');
+  const canteen = initialBasicCatalog.find((entry) => entry.name === 'Cantil');
+  assert.deepEqual(canteen?.payload, { kind: 'CONTAINER', capacity: 1, liquidType: 'Água' });
+  assert.equal(canteen?.mechanics.kind.status, 'CONFIGURED');
+  assert.equal(canteen?.mechanics.storage.status, 'CONFIGURED');
+  const ration = initialBasicCatalog.find((entry) => entry.name === 'Ração de viagem');
+  assert.equal(ration?.mechanics.kind.status, 'CONFIGURED');
+  assert.equal(ration?.mechanics.effects.status, 'NOT_APPLICABLE');
+  const foodNames = ['Pão', 'Carne', 'Peixe', 'Fruta', 'Legumes', 'Ovos', 'Queijo', 'Mel', 'Nozes e castanhas', 'Sopa'];
+  for (const name of foodNames) {
+    const entry = initialBasicCatalog.find((candidate) => candidate.name === name);
+    assert.equal(entry?.itemType, 'FOOD');
+  }
+  const drinkNames = ['Água', 'Água contaminada', 'Leite', 'Suco', 'Chá', 'Vinho', 'Cerveja', 'Hidromel'];
+  for (const name of drinkNames) {
+    const entry = initialBasicCatalog.find((candidate) => candidate.name === name);
+    assert.equal(entry?.itemType, 'DRINK');
+  }
+});
 
 test('parses bounded dice expressions without evaluating input', () => {
   assert.deepEqual(parseDiceExpression('2d8'), {
@@ -88,7 +137,24 @@ test('campaign combat rules keep old campaigns in explicit static mode', () => {
   assert.throws(() => parseCampaignCombatRules({ ...rules, mode: 'BODY_REGION', surprise: true }));
 });
 
+test('initial ability catalog separates spells and powers without claiming execution support', () => {
+  assert.equal(initialSpellCatalog.length, 8);
+  assert.equal(initialPowerCatalog.length, 8);
+  assert.equal(initialAbilityCatalog.length, 16);
+  const names = new Set<string>();
+  for (const ability of initialAbilityCatalog) {
+    assert.ok(ability.name.trim());
+    assert.ok(ability.description.trim());
+    assert.ok(!names.has(ability.name));
+    names.add(ability.name);
+    assert.equal(ability.serverExecution, 'NOT_IMPLEMENTED');
+    assert.deepEqual(ability.cost, { status: 'PENDING' });
+    assert.deepEqual(ability.requirements, { status: 'PENDING' });
+  }
+});
+
 test('catalog persistence initializes unknown mechanics as pending and rejects invalid mechanics', async () => {
+  process.env.GLOBAL_ADMIN_USER_IDS = 'item-validation-leader';
   const repository = new MemoryGameRepository();
   const characterResult = createPlayerCharacter(defaultRules, {
     name: 'Teste',
@@ -166,4 +232,36 @@ test('catalog persistence initializes unknown mechanics as pending and rejects i
     ),
     (error: unknown) => error instanceof CampaignAccessError && error.statusCode === 400,
   );
+
+  await repository.upsertGlobalCatalogEntry('item-validation-leader', {
+    category: 'AMMUNITION',
+    slug: 'flechas-instantaneas',
+    name: 'Flechas instantâneas',
+    description: 'Flechas disponibilizadas automaticamente em todas as campanhas.',
+    payload: {},
+    version: 1,
+    isActive: true,
+    weightGrams: 20,
+    basePriceBronze: '1',
+    sellPercent: 50,
+    maxStack: 50,
+    itemType: 'AMMUNITION',
+    mechanics: {
+      ...pendingItemMechanics,
+      kind: { status: 'CONFIGURED', value: 'AMMUNITION' },
+      category: { status: 'CONFIGURED', value: 'AMMUNITION' },
+      subcategory: { status: 'CONFIGURED', value: 'Flechas' },
+      stackLimit: { status: 'CONFIGURED', value: 50 },
+      consumable: { status: 'CONFIGURED', value: true },
+      ammunition: {
+        status: 'CONFIGURED',
+        value: { ammunitionType: 'FLECHAS', capacity: 50 },
+      },
+    },
+  });
+  const campaignItems = await repository.listCampaignItems(
+    adventure.state.campaign.id,
+    'item-validation-leader',
+  );
+  assert.ok(campaignItems.some((item) => item.name === 'Flechas instantâneas'));
 });

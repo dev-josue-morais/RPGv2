@@ -1,6 +1,5 @@
 import type { CombatantSheet } from './characters.js';
 import type { GameRules } from './rules.js';
-import type { SurvivalRules } from './survival.js';
 import type { ProgressionRules } from './progression.js';
 import type {
   CampaignEconomyRules,
@@ -115,8 +114,6 @@ export interface AdventureState {
   campaignItems: CampaignItem[];
   currencyName: string;
   wallets: Record<string, CharacterWallet>;
-  clock: AdventureClock;
-  survivalRules: SurvivalRules;
   progressionRules: ProgressionRules;
   economySettings: GlobalEconomySettings;
   economyRules: CampaignEconomyRules;
@@ -124,11 +121,6 @@ export interface AdventureState {
   creatureInstances: CreatureInstanceView[];
 }
 
-export interface AdventureClock {
-  gameMinutes: number;
-  version: number;
-  updatedAt: string;
-}
 
 export interface CampaignItem {
   id: string;

@@ -165,8 +165,6 @@ function persistedAdventureRecord(
     currentScene: 'A jornada começa.',
     status: 'ACTIVE' as const,
     updatedAt: new Date('2026-01-01T00:00:00.000Z'),
-    gameMinutes: 0,
-    clockVersion: 1,
     campaign: {
       id: 'postgres-multi-campaign',
       name: 'Grupo persistente',
@@ -198,9 +196,6 @@ function persistedAdventureRecord(
             liquidType: item.liquidType as string | null,
             contaminated: item.contaminated as boolean,
           })),
-        hunger: 100,
-        thirst: 100,
-        survivalDamageMinutes: 0,
         experience: 0,
         attributePoints: 0,
         skillPoints: 0,
@@ -221,8 +216,6 @@ function persistedAdventureRecord(
         carryCapacityRules: null,
         version: 1,
       },
-      survivalRules: null,
-      survivalRulesVersion: 1,
       progressionRules: null,
       progressionRulesVersion: 1,
     },
@@ -1248,10 +1241,6 @@ test('configured initial kit is granted once to every selected player from campa
     availableQuantity: 5,
     isActive: true,
   });
-  await repository.updateSurvivalRules('initial-kit-campaign', 'test-user', {
-    initialKitEnabled: true,
-    initialKit: [{ catalogItemName: item.name, quantity: 2 }],
-  });
   const selectedIds = ['kit-player-a', 'kit-player-b'];
   for (const [index, id] of selectedIds.entries()) {
     const player = createPlayerCharacter(
@@ -1337,7 +1326,6 @@ test('PostgreSQL adventure creation associates every selected character and crea
     campaign: {
       create: async (args: { data: { id: string } }) => ({
         id: args.data.id,
-        survivalRules: null,
       }),
     },
     campaignParticipant: { create: async () => undefined },
@@ -1427,7 +1415,6 @@ test('PostgreSQL creates the campaign creature, immutable version, and adventure
     campaign: {
       create: async (args: { data: { id: string } }) => ({
         id: args.data.id,
-        survivalRules: null,
       }),
     },
     campaignParticipant: { create: async () => undefined },
@@ -1553,12 +1540,9 @@ test('PostgreSQL concurrent inventory grants use a conditional stock decrement',
         id: 'postgres-multi-session',
         campaignId: 'postgres-multi-campaign',
         status: 'ACTIVE',
-        gameMinutes: 0,
-        clockVersion: 1,
         campaign: {
           characterAssignmentsLockedAt: null,
           ruleSet: { version: defaultRules.version },
-          survivalRules: { enabled: false },
         },
       }),
       update: async () => undefined,

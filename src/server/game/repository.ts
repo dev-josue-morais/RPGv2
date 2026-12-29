@@ -34,7 +34,6 @@ import {
   type RangeBand,
 } from '../../shared/game/rules.js';
 import { validateGameRules } from './rules-validation.js';
-import { defaultSurvivalRules, normalizeSurvivalRules, type SurvivalRules } from '../../shared/game/survival.js';
 import { defaultProgressionRules, normalizeProgressionRules, levelForExperience, progressionPointsBetween, type ProgressionRules } from '../../shared/game/progression.js';
 import { Prisma, PrismaClient } from '@prisma/client';
 import {
@@ -184,18 +183,16 @@ export type CampaignItemInput =
     mechanics?: unknown;
   };
 
-type IdempotentSurvivalActionKind =
-  | 'CLOCK_ADVANCE'
-  | 'CONSUME_FOOD'
+type IdempotentContainerActionKind =
   | 'CONSUME_DRINK'
   | 'REFILL_CONTAINER';
 
-interface SurvivalActionFingerprint {
+interface ContainerActionFingerprint {
   campaignId: string;
   sessionId: string;
   actorUserId: string;
   combatantId: string;
-  kind: IdempotentSurvivalActionKind;
+  kind: IdempotentContainerActionKind;
   durationMinutes?: number;
   itemId?: string;
   quantity?: number;
@@ -203,8 +200,8 @@ interface SurvivalActionFingerprint {
   contaminated?: boolean;
 }
 
-interface MemorySurvivalActionRecord {
-  fingerprint: SurvivalActionFingerprint;
+interface MemoryContainerActionRecord {
+  fingerprint: ContainerActionFingerprint;
   result: AdventureState;
 }
 
@@ -384,9 +381,6 @@ interface AdventureCombatantRecord {
   attributes: Array<{ code: string; value: number }>;
   skills: Array<{ code: string; rank: number }>;
   inventory: Array<{ id: string; name: string; quantity: number; state: string; catalogItemId: string | null; weightGrams: number | null; liquidDensityGramsPerLiter: number | null; liquidQuantity: number | null; liquidCapacity: number | null; liquidType: string | null; contaminated: boolean }>;
-  hunger: number;
-  thirst: number;
-  survivalDamageMinutes: number;
   experience: number;
   advancementPoints: number;
   attributePoints: number;
@@ -400,8 +394,6 @@ interface AdventureRecord {
   currentScene: string;
   status: 'ACTIVE' | 'ENDED';
   updatedAt: Date;
-  gameMinutes: number;
-  clockVersion: number;
   campaign: {
     id: string;
     name: string;
@@ -456,8 +448,6 @@ interface AdventureRecord {
       carryCapacityRules: Prisma.JsonValue | null;
       version: number;
     };
-    survivalRules: Prisma.JsonValue | null;
-    survivalRulesVersion: number;
     progressionRules: Prisma.JsonValue | null;
     progressionRulesVersion: number;
   };
@@ -597,12 +587,8 @@ export interface GameRepository {
   removeCampaignItem(campaignId: string, userId: string, itemId: string): Promise<void>;
   updateCharacterInventory(campaignId: string, sessionId: string, userId: string, combatantId: string, itemId: string, quantity: number, state: string, reason: string): Promise<AdventureState>;
   updateCharacterWallet(campaignId: string, sessionId: string, userId: string, combatantId: string, amountBronze: string, kind: 'RECEIVE' | 'SPEND', reason: string, requestId: string): Promise<AdventureState>;
-  getSurvivalRules(campaignId: string, userId: string): Promise<SurvivalRules>;
-  updateSurvivalRules(campaignId: string, userId: string, rules: Partial<SurvivalRules>): Promise<SurvivalRules>;
-  consumeFood(campaignId: string, sessionId: string, userId: string, combatantId: string, itemId: string, quantity?: number, requestId?: string): Promise<AdventureState>;
   consumeDrink(campaignId: string, sessionId: string, userId: string, combatantId: string, itemId: string, quantity: number, requestId?: string): Promise<AdventureState>;
   refillContainer(campaignId: string, sessionId: string, userId: string, combatantId: string, itemId: string, quantity: number, liquidType: string, requestId: string, contaminated?: boolean): Promise<AdventureState>;
-  advanceClock(sessionId: string, userId: string, combatantId: string, durationMinutes: number, requestId?: string): Promise<AdventureState>;
   purchaseItem(campaignId: string, sessionId: string, userId: string, combatantId: string, itemId: string, quantity: number, requestId: string): Promise<AdventureState>;
   getEconomySettings(campaignId: string, userId: string): Promise<{ settings: GlobalEconomySettings; rules: CampaignEconomyRules }>;
   getGlobalEconomySettings(userId: string): Promise<GlobalEconomySettings>;
@@ -679,7 +665,7 @@ export class MemoryGameRepository implements GameRepository {
   private readonly actionRequests = new Map<string, AdventureState>();
   private readonly actionRequestOwners = new Map<string, MemoryActionRequestOwner>();
   private readonly actionRequestLocks = new Map<string, Promise<void>>();
-  private readonly survivalActionRequests = new Map<string, MemorySurvivalActionRecord>();
+  private readonly containerActionRequests = new Map<string, MemoryContainerActionRecord>();
   private readonly purchaseRequests = new Map<string, {
     userId: string;
     combatantId: string;
@@ -703,7 +689,6 @@ export class MemoryGameRepository implements GameRepository {
     usedByUserId?: string;
   }>();
   private readonly aiUsage = new Map<string, number>();
-  private readonly campaignSurvivalRules = new Map<string, SurvivalRules>();
   private readonly globalAdministrators = new Map<string, true>();
   private readonly globalCatalog = new Map<string, GlobalCatalogEntryView[]>();
   private readonly campaignProgressionRules = new Map<string, ProgressionRules>();
@@ -1028,6 +1013,7 @@ export class MemoryGameRepository implements GameRepository {
         }, now),
       );
     }
+    this.ensureMemoryCampaignItems(input.campaignId);
 
     const state: AdventureState = {
       campaign: { id: input.campaignId, name: input.campaignName },
@@ -1059,20 +1045,20 @@ export class MemoryGameRepository implements GameRepository {
         currencyName: 'Moedas',
         movements: [],
       }])),
-      clock: { gameMinutes: 0, version: 1, updatedAt: now },
-      survivalRules: structuredClone(this.campaignSurvivalRules.get(input.campaignId) ?? defaultSurvivalRules),
       progressionRules: structuredClone(effectiveProgression),
       economySettings: structuredClone(this.economySettings),
       economyRules: structuredClone(this.campaignEconomyRules.get(input.campaignId) ?? {}),
       carryLoads: {},
     };
     refreshCarryLoads(state);
-    const kitRules = state.survivalRules;
+    const initialKit = [
+      { catalogItemName: 'Ração de viagem', quantity: 2 },
+      { catalogItemName: 'Cantil', quantity: 1 },
+    ];
     const kitStockUsage = new Map<string, number>();
-    if (kitRules.initialKitEnabled) {
-      for (const selected of selectedCharacters) {
-        const inventory = state.combatantInventories[selected.id];
-        for (const kitItem of kitRules.initialKit) {
+    for (const selected of selectedCharacters) {
+      const inventory = state.combatantInventories[selected.id];
+      for (const kitItem of initialKit) {
           const catalog = state.campaignItems.find((item) =>
             item.isActive &&
             item.name.toLocaleLowerCase() === kitItem.catalogItemName.toLocaleLowerCase(),
@@ -1087,8 +1073,7 @@ export class MemoryGameRepository implements GameRepository {
           ) {
             throw new CampaignAccessError('O kit inicial excede a quantidade permitida para um item.', 409);
           }
-          const container = catalog.category.toLocaleUpperCase().includes('CANTIL') ||
-            catalog.properties?.kind === 'CONTAINER';
+          const container = isContainerCatalogItem(catalog);
           if (currentItem) {
             currentItem.quantity += kitItem.quantity;
           } else {
@@ -1105,9 +1090,9 @@ export class MemoryGameRepository implements GameRepository {
               catalogItemId: catalog.id,
               ...(container
                 ? {
-                    liquidCapacity: typeof catalog.properties?.capacity === 'number' ? catalog.properties.capacity : 1,
-                    liquidQuantity: typeof catalog.properties?.capacity === 'number' ? catalog.properties.capacity : 1,
-                    liquidType: 'Água',
+                    liquidCapacity: getContainerCapacity(catalog) ?? 1,
+                    liquidQuantity: getContainerCapacity(catalog) ?? 1,
+                    liquidType: getContainerLiquidType(catalog),
                     contaminated: false,
                   }
                 : {}),
@@ -1119,7 +1104,6 @@ export class MemoryGameRepository implements GameRepository {
           );
         }
       }
-    }
     for (const [itemId, quantity] of kitStockUsage) {
       const catalog = state.campaignItems.find((item) => item.id === itemId);
       if (catalog?.availableQuantity !== undefined && quantity > catalog.availableQuantity) {
@@ -1367,15 +1351,6 @@ export class MemoryGameRepository implements GameRepository {
       next.state.combat = structuredClone(updatedCombat);
     }
 
-    const rules = next.state.survivalRules ?? defaultSurvivalRules;
-    if (rules.enabled) {
-      const duration = Math.max(
-        0,
-        Math.min(rules.maxActionMinutes, input.durationMinutes ?? rules.defaultActionMinutes),
-      );
-      advanceMemorySurvival(next.state, rules, duration);
-    }
-
     const now = new Date().toISOString();
     const campaignItems = this.campaignItems.get(next.state.campaign.id) ?? next.state.campaignItems;
     const inventoryResult = applyAdventureInventoryChanges(
@@ -1444,121 +1419,6 @@ export class MemoryGameRepository implements GameRepository {
     return structuredClone(next);
   }
 
-  async getSurvivalRules(campaignId: string, userId: string): Promise<SurvivalRules> {
-    this.requireMemoryLeader(campaignId, userId);
-    return structuredClone(this.campaignSurvivalRules.get(campaignId) ?? defaultSurvivalRules);
-  }
-
-  async updateSurvivalRules(campaignId: string, userId: string, rules: Partial<SurvivalRules>): Promise<SurvivalRules> {
-    this.requireMemoryLeader(campaignId, userId);
-    const current = this.campaignSurvivalRules.get(campaignId) ?? defaultSurvivalRules;
-    const next = normalizeSurvivalRules({ ...current, ...rules, survivalRulesVersion: current.survivalRulesVersion + 1 });
-    this.campaignSurvivalRules.set(campaignId, next);
-    for (const result of this.adventures.values()) {
-      if (result.state.campaign.id === campaignId) result.state.survivalRules = structuredClone(next);
-    }
-    return structuredClone(next);
-  }
-
-  async advanceClock(
-    sessionId: string,
-    userId: string,
-    combatantId: string,
-    durationMinutes: number,
-    requestId?: string,
-  ): Promise<AdventureState> {
-    const result = this.adventures.get(sessionId);
-    if (!result) throw new CampaignAccessError('A aventura não foi encontrada.', 404);
-    await this.assertCanControlCampaignCharacter(sessionId, userId, combatantId);
-    if (requestId) {
-      validateRequestId(requestId);
-      const replay = this.getMemorySurvivalReplay(
-        requestId,
-        {
-          campaignId: result.state.campaign.id,
-          sessionId,
-          actorUserId: userId,
-          combatantId,
-          kind: 'CLOCK_ADVANCE',
-          durationMinutes,
-        },
-      );
-      if (replay) return replay;
-    }
-    const rules = result.state.survivalRules ?? defaultSurvivalRules;
-    advanceMemorySurvival(
-      result.state,
-      rules,
-      Math.max(0, Math.min(rules.maxActionMinutes, durationMinutes)),
-      rules.enabled,
-    );
-    this.adventures.set(sessionId, structuredClone(result));
-    if (requestId) {
-      this.saveMemorySurvivalAction(requestId, {
-        campaignId: result.state.campaign.id,
-        sessionId,
-        actorUserId: userId,
-        combatantId,
-        kind: 'CLOCK_ADVANCE',
-        durationMinutes,
-      }, result.state);
-    }
-    return structuredClone(result.state);
-  }
-
-  async consumeFood(
-    campaignId: string,
-    sessionId: string,
-    userId: string,
-    combatantId: string,
-    itemId: string,
-    quantity = 1,
-    requestId?: string,
-  ): Promise<AdventureState> {
-    const adventure = this.adventures.get(sessionId);
-    if (!adventure || adventure.state.campaign.id !== campaignId) throw new CampaignAccessError('A aventura não foi encontrada.', 404);
-    await this.assertCanControlCampaignCharacter(sessionId, userId, combatantId);
-    if (requestId) {
-      validateRequestId(requestId);
-      const replay = this.getMemorySurvivalReplay(requestId, {
-        campaignId,
-        sessionId,
-        actorUserId: userId,
-        combatantId,
-        itemId,
-        quantity,
-        kind: 'CONSUME_FOOD',
-      });
-      if (replay) return replay;
-    }
-    const item = (adventure.state.combatantInventories[combatantId] ?? []).find((entry) => entry.catalogItemId === itemId);
-    const catalog = (this.campaignItems.get(campaignId) ?? []).find((entry) => entry.id === itemId);
-    const amount = Math.max(1, Math.min(99, Math.trunc(quantity)));
-    if (!item || item.quantity < amount || !catalog) throw new CampaignAccessError('Alimento ou quantidade insuficiente.', 409);
-    const satiety = typeof catalog.properties?.satiety === 'number' ? catalog.properties.satiety : 20;
-    item.quantity -= amount;
-    if (item.quantity === 0) {
-      adventure.state.combatantInventories[combatantId] =
-        (adventure.state.combatantInventories[combatantId] ?? []).filter((entry) => entry.catalogItemId !== itemId);
-    }
-    const character = adventure.state.combatants.find((entry) => entry.id === combatantId);
-    if (character) character.hunger = Math.max(0, Math.min(100, (character.hunger ?? 100) + satiety * amount));
-    if (adventure.state.character.id === combatantId) adventure.state.character.hunger = character?.hunger;
-    this.adventures.set(sessionId, structuredClone(adventure));
-    if (requestId) {
-      this.saveMemorySurvivalAction(requestId, {
-        campaignId,
-        sessionId,
-        actorUserId: userId,
-        combatantId,
-        itemId,
-        quantity,
-        kind: 'CONSUME_FOOD',
-      }, adventure.state);
-    }
-    return structuredClone(adventure.state);
-  }
-
   async consumeDrink(
     campaignId: string,
     sessionId: string,
@@ -1573,7 +1433,7 @@ export class MemoryGameRepository implements GameRepository {
     await this.assertCanControlCampaignCharacter(sessionId, userId, combatantId);
     if (requestId) {
       validateRequestId(requestId);
-      const replay = this.getMemorySurvivalReplay(requestId, {
+      const replay = this.getMemoryContainerReplay(requestId, {
         campaignId,
         sessionId,
         actorUserId: userId,
@@ -1588,14 +1448,9 @@ export class MemoryGameRepository implements GameRepository {
     if (!item || (item.liquidQuantity ?? 0) <= 0 || (item.liquidCapacity ?? 0) <= 0) throw new CampaignAccessError('O recipiente está vazio ou não é válido.', 409);
     const drink = Math.max(0.1, Math.min(item.liquidQuantity ?? 0, quantity));
     item.liquidQuantity = (item.liquidQuantity ?? 0) - drink;
-    const catalog = (this.campaignItems.get(campaignId) ?? []).find((entry) => entry.id === itemId);
-    const hydration = typeof catalog?.properties?.hydration === 'number' ? catalog.properties.hydration : 25;
-    const character = adventure.state.combatants.find((entry) => entry.id === combatantId);
-    if (character) character.thirst = Math.max(0, Math.min(100, (character.thirst ?? 100) + hydration * (drink / (item.liquidCapacity ?? drink))));
-    if (adventure.state.character.id === combatantId) adventure.state.character.thirst = character?.thirst;
     this.adventures.set(sessionId, structuredClone(adventure));
     if (requestId) {
-      this.saveMemorySurvivalAction(requestId, {
+      this.saveMemoryContainerAction(requestId, {
         campaignId,
         sessionId,
         actorUserId: userId,
@@ -1623,7 +1478,7 @@ export class MemoryGameRepository implements GameRepository {
     if (!adventure || adventure.state.campaign.id !== campaignId) throw new CampaignAccessError('A aventura não foi encontrada.', 404);
     await this.assertCanControlCampaignCharacter(sessionId, userId, combatantId);
     validateRequestId(requestId);
-    const fingerprint: SurvivalActionFingerprint = {
+    const fingerprint: ContainerActionFingerprint = {
       campaignId,
       sessionId,
       actorUserId: userId,
@@ -1634,7 +1489,7 @@ export class MemoryGameRepository implements GameRepository {
       contaminated,
       kind: 'REFILL_CONTAINER',
     };
-    const replay = this.getMemorySurvivalReplay(requestId, fingerprint);
+    const replay = this.getMemoryContainerReplay(requestId, fingerprint);
     if (replay) return replay;
     const item = (adventure.state.combatantInventories[combatantId] ?? []).find((entry) => entry.catalogItemId === itemId);
     if (!item || !item.liquidCapacity) throw new CampaignAccessError('Este item não é um recipiente válido.', 404);
@@ -1642,7 +1497,7 @@ export class MemoryGameRepository implements GameRepository {
     item.liquidType = liquidType.trim().slice(0, 40);
     item.contaminated = contaminated;
     this.adventures.set(sessionId, structuredClone(adventure));
-    this.saveMemorySurvivalAction(requestId, fingerprint, adventure.state);
+    this.saveMemoryContainerAction(requestId, fingerprint, adventure.state);
     return structuredClone(adventure.state);
   }
 
@@ -1785,6 +1640,7 @@ export class MemoryGameRepository implements GameRepository {
     const entries = [...this.globalCatalog.values()].flat().filter((entry) =>
       entry.isActive &&
       entry.category !== 'EXP e progressão' &&
+      !isAbilityCatalogCategory(entry.category) &&
       (!category || entry.category === category),
     );
     return structuredClone(entries);
@@ -1796,6 +1652,9 @@ export class MemoryGameRepository implements GameRepository {
     if (!entry) throw new CampaignAccessError('O conteúdo global não está disponível.', 404);
     if (entry.category === 'EXP e progressão') {
       throw new CampaignAccessError('As regras de progressão são aplicadas automaticamente à campanha.', 409);
+    }
+    if (isAbilityCatalogCategory(entry.category)) {
+      throw new CampaignAccessError('Magias e poderes não são itens de inventário.', 409);
     }
     const items = this.campaignItems.get(campaignId) ?? [];
     if (items.some((item) => item.name === entry.name)) throw new CampaignAccessError('Já existe um item com este nome na campanha.', 409);
@@ -1875,6 +1734,11 @@ export class MemoryGameRepository implements GameRepository {
       ...(this.globalCatalog.get(entry.category) ?? []),
       saved,
     ]);
+    if (entry.category !== 'EXP e progressão' && !isAbilityCatalogCategory(entry.category)) {
+      for (const campaignId of this.campaignNames.keys()) {
+        this.ensureMemoryCampaignItems(campaignId);
+      }
+    }
     return structuredClone(saved);
   }
 
@@ -2021,7 +1885,7 @@ export class MemoryGameRepository implements GameRepository {
       }
       if (
         this.experienceAwards.has(experienceRequestKey(campaignId, requestId)) ||
-        this.survivalActionRequests.has(requestKey) ||
+        this.containerActionRequests.has(requestKey) ||
         this.actionRequests.has(`${sessionId}:${requestId}`)
       ) {
         throw new CampaignAccessError('O requestId já foi usado em outra operação.', 409);
@@ -2240,7 +2104,7 @@ export class MemoryGameRepository implements GameRepository {
     const adventure = this.adventures.get(adventureId);
     const actualCampaignId = campaignId || adventure?.state.campaign.id;
     if (!actualCampaignId) return undefined;
-    const operation = this.survivalActionRequests.get(actionRequestKey(actualCampaignId, requestId));
+    const operation = this.containerActionRequests.get(actionRequestKey(actualCampaignId, requestId));
     if (operation) {
       throw new CampaignAccessError('O requestId já foi usado em outra operação.', 409);
     }
@@ -2301,6 +2165,7 @@ export class MemoryGameRepository implements GameRepository {
     if (!this.hasActiveParticipant(campaignId, userId)) {
       throw new CampaignAccessError('Você não participa desta campanha.', 404);
     }
+    this.ensureMemoryCampaignItems(campaignId);
     return structuredClone(this.campaignItems.get(campaignId) ?? []);
   }
 
@@ -2878,14 +2743,14 @@ export class MemoryGameRepository implements GameRepository {
     }
   }
 
-  private getMemorySurvivalReplay(
+  private getMemoryContainerReplay(
     requestId: string,
-    fingerprint: SurvivalActionFingerprint,
+    fingerprint: ContainerActionFingerprint,
   ): AdventureState | undefined {
     const key = actionRequestKey(fingerprint.campaignId, requestId);
-    const previous = this.survivalActionRequests.get(key);
+    const previous = this.containerActionRequests.get(key);
     if (previous) {
-      assertSameSurvivalFingerprint(previous.fingerprint, fingerprint);
+      assertSameContainerFingerprint(previous.fingerprint, fingerprint);
       return structuredClone(previous.result);
     }
     for (const [requestKey, state] of this.actionRequests) {
@@ -2899,17 +2764,58 @@ export class MemoryGameRepository implements GameRepository {
     return undefined;
   }
 
-  private saveMemorySurvivalAction(
+  private saveMemoryContainerAction(
     requestId: string,
-    fingerprint: SurvivalActionFingerprint,
+    fingerprint: ContainerActionFingerprint,
     result: AdventureState,
   ): void {
     const requestKey = actionRequestKey(fingerprint.campaignId, requestId);
-    this.survivalActionRequests.set(requestKey, {
+    this.containerActionRequests.set(requestKey, {
       fingerprint: structuredClone(fingerprint),
       result: structuredClone(result),
     });
     this.actionRequests.set(`${fingerprint.sessionId}:${requestId}`, structuredClone(result));
+  }
+
+  private ensureMemoryCampaignItems(campaignId: string): void {
+    const current = this.campaignItems.get(campaignId) ?? [];
+    const byGlobalId = new Map(
+      current
+        .filter((item) => item.globalEntryId)
+        .map((item) => [item.globalEntryId!, item]),
+    );
+    const additions: CampaignItem[] = [];
+    for (const entry of [...this.globalCatalog.values()].flat()) {
+      if (!entry.isActive || entry.category === 'EXP e progressão' ||
+        isAbilityCatalogCategory(entry.category) || byGlobalId.has(entry.id)) continue;
+      const copyId = randomUUID();
+      additions.push({
+        id: randomUUID(),
+        name: entry.name,
+        description: entry.description,
+        category: entry.category,
+        weightGrams: entry.weightGrams ?? undefined,
+        basePriceBronze: entry.basePriceBronze ?? undefined,
+        sellPercent: entry.sellPercent ?? undefined,
+        maxStack: entry.maxStack ?? 99,
+        itemType: entry.itemType ?? 'GENERAL',
+        liquidDensityGramsPerLiter: entry.liquidDensityGramsPerLiter ?? undefined,
+        globalEntryId: entry.id,
+        globalSourceVersion: entry.version,
+        catalogCopyId: copyId,
+        mechanics: structuredClone(entry.mechanics),
+        properties: structuredClone(entry.payload),
+        isActive: true,
+      });
+    }
+    if (additions.length > 0) {
+      this.campaignItems.set(campaignId, [...current, ...additions]);
+      for (const adventure of this.adventures.values()) {
+        if (adventure.state.campaign.id === campaignId) {
+          adventure.state.campaignItems = structuredClone(this.campaignItems.get(campaignId) ?? []);
+        }
+      }
+    }
   }
 
   private hasActiveParticipant(campaignId: string, userId: string): boolean {
@@ -3083,8 +2989,10 @@ export class PrismaGameRepository implements GameRepository {
       where: category
         ? category === 'EXP e progressão'
           ? { isActive: true, id: '__NO_PROGRESSION_CATEGORY__' }
-          : { isActive: true, category }
-        : { isActive: true, category: { not: 'EXP e progressão' } },
+          : isAbilityCatalogCategory(category)
+            ? { isActive: true, id: '__NO_ABILITY_CATEGORY__' }
+            : { isActive: true, category }
+        : { isActive: true, category: { notIn: ['EXP e progressão', 'Magias', 'Poderes'] } },
       orderBy: [{ category: 'asc' }, { name: 'asc' }],
     });
     return entries.map((entry: Parameters<typeof mapGlobalCatalogEntry>[0]) =>
@@ -3107,6 +3015,9 @@ export class PrismaGameRepository implements GameRepository {
       if (!source) throw new CampaignAccessError('O conteúdo global não está disponível.', 404);
       if (source.category === 'EXP e progressão') {
         throw new CampaignAccessError('As regras de progressão são aplicadas automaticamente à campanha.', 409);
+      }
+      if (isAbilityCatalogCategory(source.category)) {
+        throw new CampaignAccessError('Magias e poderes não são itens de inventário.', 409);
       }
       const existing = await transaction.campaignItem.findFirst({
         where: { campaignId, globalEntryId: source.id },
@@ -3209,6 +3120,49 @@ export class PrismaGameRepository implements GameRepository {
             mechanics: jsonInput(validatedMechanics),
           },
         });
+    if (saved.isActive && saved.category !== 'EXP e progressão' && !isAbilityCatalogCategory(saved.category)) {
+      await this.prisma.$transaction(async (transaction: Prisma.TransactionClient) => {
+        const campaigns = await transaction.campaign.findMany({ select: { id: true } });
+        for (const campaign of campaigns) {
+          const existing = await transaction.campaignItem.findFirst({
+            where: { campaignId: campaign.id, globalEntryId: saved.id },
+            select: { id: true },
+          });
+          if (existing) continue;
+          const copy = await transaction.campaignCatalogCopy.create({
+            data: {
+              campaignId: campaign.id,
+              globalEntryId: saved.id,
+              category: saved.category,
+              name: saved.name,
+              description: saved.description,
+              payload: jsonInput(saved.payload),
+              mechanics: jsonInput(saved.mechanics),
+              sourceVersion: saved.version,
+            },
+          });
+          await transaction.campaignItem.create({
+            data: {
+              campaignId: campaign.id,
+              name: saved.name,
+              description: saved.description,
+              category: saved.category,
+              weightGrams: saved.weightGrams,
+              basePriceBronze: saved.basePriceBronze,
+              sellPercent: saved.sellPercent,
+              maxStack: saved.maxStack ?? 99,
+              itemType: saved.itemType ?? 'GENERAL',
+              liquidDensityGramsPerLiter: saved.liquidDensityGramsPerLiter,
+              globalEntryId: saved.id,
+              globalSourceVersion: saved.version,
+              catalogCopyId: copy.id,
+              mechanics: jsonInput(saved.mechanics),
+              properties: jsonInput(saved.payload),
+            },
+          });
+        }
+      });
+    }
     await this.prisma.administrativeAudit.create({
       data: {
         administratorUserId: userId,
@@ -3979,8 +3933,56 @@ export class PrismaGameRepository implements GameRepository {
   async listCampaignItems(campaignId: string, userId: string): Promise<CampaignItem[]> {
     const participant = await this.prisma.campaignParticipant.findUnique({ where: { campaignId_userId: { campaignId, userId } } });
     if (!participant || participant.status !== 'ACTIVE') throw new CampaignAccessError('Voc? n?o participa desta campanha.', 404);
-    const items = await this.prisma.campaignItem.findMany({ where: { campaignId, isActive: true }, orderBy: { name: 'asc' } });
-    return items.map(mapCampaignItem);
+    return this.prisma.$transaction(async (transaction: Prisma.TransactionClient) => {
+      const globals = await transaction.globalCatalogEntry.findMany({
+        where: { isActive: true, category: { notIn: ['EXP e progressão', 'Magias', 'Poderes'] } },
+      });
+      const existing = await transaction.campaignItem.findMany({
+        where: { campaignId, isActive: true },
+        select: { globalEntryId: true },
+      });
+      const existingGlobalIds = new Set(existing.map((item) => item.globalEntryId).filter((id): id is string => Boolean(id)));
+      for (const source of globals) {
+        if (existingGlobalIds.has(source.id)) continue;
+        const copy = await transaction.campaignCatalogCopy.create({
+          data: {
+            campaignId,
+            globalEntryId: source.id,
+            category: source.category,
+            name: source.name,
+            description: source.description,
+            payload: jsonInput(source.payload),
+            mechanics: jsonInput(source.mechanics),
+            sourceVersion: source.version,
+          },
+        });
+        await transaction.campaignItem.create({
+          data: {
+            campaignId,
+            name: source.name,
+            description: source.description,
+            category: source.category,
+            weightGrams: source.weightGrams,
+            basePriceBronze: source.basePriceBronze,
+            sellPercent: source.sellPercent,
+            maxStack: source.maxStack ?? 99,
+            itemType: source.itemType ?? 'GENERAL',
+            liquidDensityGramsPerLiter: source.liquidDensityGramsPerLiter,
+            globalEntryId: source.id,
+            globalSourceVersion: source.version,
+            catalogCopyId: copy.id,
+            mechanics: jsonInput(source.mechanics),
+            properties: jsonInput(source.payload),
+          },
+        });
+        existingGlobalIds.add(source.id);
+      }
+      const items = await transaction.campaignItem.findMany({
+        where: { campaignId, isActive: true },
+        orderBy: { name: 'asc' },
+      });
+      return items.map(mapCampaignItem);
+    });
   }
 
   async upsertCampaignItem(campaignId: string, userId: string, item: CampaignItemInput): Promise<CampaignItem> {
@@ -4197,39 +4199,9 @@ export class PrismaGameRepository implements GameRepository {
     }
   }
 
-  async getSurvivalRules(campaignId: string, userId: string): Promise<SurvivalRules> {
-    const participant = await this.prisma.campaignParticipant.findUnique({
-      where: { campaignId_userId: { campaignId, userId } },
-    });
-    if (!participant || participant.status !== 'ACTIVE') throw new CampaignAccessError('Você não participa desta campanha.', 404);
-    const campaign = await this.prisma.campaign.findUnique({ where: { id: campaignId }, select: { survivalRules: true } });
-    if (!campaign) throw new CampaignAccessError('A campanha não foi encontrada.', 404);
-    return normalizeSurvivalRules(isRecord(campaign.survivalRules) ? campaign.survivalRules as unknown as Partial<SurvivalRules> : null);
-  }
-
-  async updateSurvivalRules(campaignId: string, userId: string, rules: Partial<SurvivalRules>): Promise<SurvivalRules> {
-    const participant = await this.prisma.campaignParticipant.findUnique({
-      where: { campaignId_userId: { campaignId, userId } },
-    });
-    if (!participant || participant.status !== 'ACTIVE' || participant.role !== 'LEADER') {
-      throw new CampaignAccessError('Somente o líder pode configurar a sobrevivência.', 403);
-    }
-    const campaign = await this.prisma.campaign.findUnique({ where: { id: campaignId }, select: { survivalRulesVersion: true } });
-    if (!campaign) throw new CampaignAccessError('A campanha não foi encontrada.', 404);
-    const next = normalizeSurvivalRules({
-      ...((rules as Partial<SurvivalRules>) ?? {}),
-      survivalRulesVersion: campaign.survivalRulesVersion + 1,
-    });
-    await this.prisma.campaign.update({
-      where: { id: campaignId },
-      data: { survivalRules: jsonInput(next), survivalRulesVersion: next.survivalRulesVersion },
-    });
-    return next;
-  }
-
-  private async replaySurvivalActionAfterConflict(
+  private async replayContainerActionAfterConflict(
     requestId: string,
-    fingerprint: SurvivalActionFingerprint,
+    fingerprint: ContainerActionFingerprint,
   ): Promise<AdventureState | undefined> {
     await assertCanControlCampaignCharacterWithClient(
       this.prisma,
@@ -4242,179 +4214,8 @@ export class PrismaGameRepository implements GameRepository {
       select: { id: true },
     });
     if (!session) throw new CampaignAccessError('A aventura não foi encontrada.', 404);
-    const replay = await findPersistedSurvivalActionReplay(this.prisma, requestId, fingerprint);
+    const replay = await findPersistedContainerActionReplay(this.prisma, requestId, fingerprint);
     return replay;
-  }
-
-  async advanceClock(
-    sessionId: string,
-    userId: string,
-    combatantId: string,
-    durationMinutes: number,
-    requestId?: string,
-  ): Promise<AdventureState> {
-    if (!Number.isFinite(durationMinutes)) {
-      throw new CampaignAccessError('A duração precisa ser um número finito.', 400);
-    }
-    if (requestId) validateRequestId(requestId);
-    let fingerprint: SurvivalActionFingerprint | undefined;
-    try {
-      return await this.prisma.$transaction(async (transaction: Prisma.TransactionClient) => {
-        const session = await transaction.adventureSession.findUnique({
-          where: { id: sessionId },
-          include: { campaign: { select: { survivalRules: true, survivalRulesVersion: true } } },
-        });
-        if (!session) throw new CampaignAccessError('A aventura não foi encontrada.', 404);
-        await assertCanControlCampaignCharacterWithClient(transaction, sessionId, userId, combatantId);
-        fingerprint = {
-          campaignId: session.campaignId,
-          sessionId,
-          actorUserId: userId,
-          combatantId,
-          durationMinutes,
-          kind: 'CLOCK_ADVANCE',
-        };
-        if (requestId) {
-          const replay = await findPersistedSurvivalActionReplay(transaction, requestId, fingerprint);
-          if (replay) return replay;
-        }
-        const rules = normalizeSurvivalRules(
-          isRecord(session.campaign.survivalRules)
-            ? session.campaign.survivalRules as unknown as Partial<SurvivalRules>
-            : null,
-        );
-        const duration = Math.max(0, Math.min(rules.maxActionMinutes, durationMinutes));
-        if (rules.enabled) {
-          const players = await transaction.combatant.findMany({
-            where: { campaignId: session.campaignId, kind: 'PLAYER' },
-            select: { id: true, hunger: true, thirst: true },
-          });
-          for (const player of players) {
-            await transaction.combatant.update({
-              where: { id: player.id },
-              data: {
-                hunger: Math.max(0, Math.min(100, Math.round(player.hunger - rules.hungerPerHour * duration / 60))),
-                thirst: Math.max(0, Math.min(100, Math.round(player.thirst - rules.thirstPerHour * duration / 60))),
-              },
-            });
-          }
-        }
-        await transaction.adventureSession.update({
-          where: { id: sessionId },
-          data: { gameMinutes: { increment: duration }, clockVersion: { increment: 1 } },
-        });
-        const record = await this.loadAdventure(sessionId, userId, transaction);
-        if (!record) throw new Error('A aventura não pôde ser recarregada.');
-        const state = mapAdventureRecord(record, this.storageMode).state;
-        if (requestId) {
-          await transaction.adventureActionRequest.create({
-            data: {
-              id: randomUUID(),
-              campaignId: session.campaignId,
-              adventureId: sessionId,
-              requestId,
-              actorUserId: userId,
-              kind: 'CLOCK_ADVANCE',
-              result: persistedSurvivalActionResult(fingerprint, state),
-            },
-          });
-        }
-        return state;
-      });
-    } catch (error) {
-      if (!requestId || !isPrismaUniqueConstraintError(error) || !fingerprint) throw error;
-      const replay = await this.replaySurvivalActionAfterConflict(requestId, fingerprint);
-      if (replay) return replay;
-      throw error;
-    }
-  }
-
-  async consumeFood(
-    campaignId: string,
-    sessionId: string,
-    userId: string,
-    combatantId: string,
-    itemId: string,
-    quantity = 1,
-    requestId?: string,
-  ): Promise<AdventureState> {
-    if (!Number.isFinite(quantity)) throw new CampaignAccessError('A quantidade precisa ser finita.', 400);
-    if (requestId) validateRequestId(requestId);
-    const fingerprint: SurvivalActionFingerprint = {
-      campaignId, sessionId, actorUserId: userId, combatantId, itemId, quantity, kind: 'CONSUME_FOOD',
-    };
-    try {
-      return await this.prisma.$transaction(async (transaction: Prisma.TransactionClient) => {
-        const session = await transaction.adventureSession.findFirst({
-          where: { id: sessionId, campaignId },
-          select: { id: true },
-        });
-        if (!session) throw new CampaignAccessError('A aventura não foi encontrada.', 404);
-        await assertCanControlCampaignCharacterWithClient(transaction, sessionId, userId, combatantId);
-        if (requestId) {
-          const replay = await findPersistedSurvivalActionReplay(transaction, requestId, fingerprint);
-          if (replay) return replay;
-        }
-        const catalog = await transaction.campaignItem.findFirst({
-          where: { id: itemId, campaignId, isActive: true },
-        });
-        const inventory = await transaction.adventureInventoryItem.findFirst({
-          where: { combatantId, catalogItemId: itemId },
-        });
-        const amount = Math.max(1, Math.min(99, Math.trunc(quantity)));
-        if (!catalog || !inventory || inventory.quantity < amount) {
-          throw new CampaignAccessError('Alimento ou quantidade insuficiente.', 409);
-        }
-        const satiety =
-          typeof catalog.properties === 'object' &&
-          catalog.properties !== null &&
-          'satiety' in catalog.properties
-            ? Math.max(0, Math.min(100, Number((catalog.properties as Record<string, unknown>).satiety) || 20))
-            : 20;
-        if (inventory.quantity === amount) {
-          await transaction.adventureInventoryItem.delete({ where: { id: inventory.id } });
-        } else {
-          await transaction.adventureInventoryItem.update({
-            where: { id: inventory.id },
-            data: { quantity: inventory.quantity - amount },
-          });
-        }
-        const player = await transaction.combatant.findUnique({
-          where: { id: combatantId },
-          select: { hunger: true },
-        });
-        if (player) {
-          await transaction.combatant.update({
-            where: { id: combatantId },
-            data: { hunger: Math.min(100, player.hunger + satiety * amount) },
-          });
-        }
-        await transaction.itemMovement.create({
-          data: {
-            campaignId, itemId, combatantId, quantity: amount,
-            operation: 'CONSUME', reason: 'Consumo de alimento', actorUserId: userId,
-          },
-        });
-        const record = await this.loadAdventure(sessionId, userId, transaction);
-        if (!record) throw new Error('A aventura não pôde ser recarregada.');
-        const state = mapAdventureRecord(record, this.storageMode).state;
-        if (requestId) {
-          await transaction.adventureActionRequest.create({
-            data: {
-              id: randomUUID(), campaignId, adventureId: sessionId, requestId,
-              actorUserId: userId, kind: 'CONSUME_FOOD',
-              result: persistedSurvivalActionResult(fingerprint, state),
-            },
-          });
-        }
-        return state;
-      });
-    } catch (error) {
-      if (!requestId || !isPrismaUniqueConstraintError(error)) throw error;
-      const replay = await this.replaySurvivalActionAfterConflict(requestId, fingerprint);
-      if (replay) return replay;
-      throw error;
-    }
   }
 
   async consumeDrink(
@@ -4428,7 +4229,7 @@ export class PrismaGameRepository implements GameRepository {
   ): Promise<AdventureState> {
     if (!Number.isFinite(quantity)) throw new CampaignAccessError('A quantidade precisa ser finita.', 400);
     if (requestId) validateRequestId(requestId);
-    const fingerprint: SurvivalActionFingerprint = {
+    const fingerprint: ContainerActionFingerprint = {
       campaignId, sessionId, actorUserId: userId, combatantId, itemId, quantity, kind: 'CONSUME_DRINK',
     };
     try {
@@ -4440,7 +4241,7 @@ export class PrismaGameRepository implements GameRepository {
         if (!session) throw new CampaignAccessError('A aventura não foi encontrada.', 404);
         await assertCanControlCampaignCharacterWithClient(transaction, sessionId, userId, combatantId);
         if (requestId) {
-          const replay = await findPersistedSurvivalActionReplay(transaction, requestId, fingerprint);
+          const replay = await findPersistedContainerActionReplay(transaction, requestId, fingerprint);
           if (replay) return replay;
         }
         const inventory = await transaction.adventureInventoryItem.findFirst({
@@ -4455,22 +4256,6 @@ export class PrismaGameRepository implements GameRepository {
           data: { liquidQuantity: (inventory.liquidQuantity ?? 0) - drink },
         });
         const catalog = await transaction.campaignItem.findFirst({ where: { id: itemId, campaignId } });
-        const hydration =
-          typeof catalog?.properties === 'object' &&
-          catalog.properties !== null &&
-          'hydration' in catalog.properties
-            ? Math.max(0, Math.min(100, Number((catalog.properties as Record<string, unknown>).hydration) || 25))
-            : 25;
-        const player = await transaction.combatant.findUnique({
-          where: { id: combatantId },
-          select: { thirst: true },
-        });
-        if (player) {
-          await transaction.combatant.update({
-            where: { id: combatantId },
-            data: { thirst: Math.min(100, player.thirst + hydration * (drink / (inventory.liquidCapacity ?? drink))) },
-          });
-        }
         await transaction.itemMovement.create({
           data: {
             campaignId, itemId, combatantId, quantity: 1, operation: 'DRINK',
@@ -4485,7 +4270,7 @@ export class PrismaGameRepository implements GameRepository {
             data: {
               id: randomUUID(), campaignId, adventureId: sessionId, requestId,
               actorUserId: userId, kind: 'CONSUME_DRINK',
-              result: persistedSurvivalActionResult(fingerprint, state),
+              result: persistedContainerActionResult(fingerprint, state),
             },
           });
         }
@@ -4493,7 +4278,7 @@ export class PrismaGameRepository implements GameRepository {
       });
     } catch (error) {
       if (!requestId || !isPrismaUniqueConstraintError(error)) throw error;
-      const replay = await this.replaySurvivalActionAfterConflict(requestId, fingerprint);
+      const replay = await this.replayContainerActionAfterConflict(requestId, fingerprint);
       if (replay) return replay;
       throw error;
     }
@@ -4512,7 +4297,7 @@ export class PrismaGameRepository implements GameRepository {
   ): Promise<AdventureState> {
     validateRequestId(requestId);
     if (!Number.isFinite(quantity)) throw new CampaignAccessError('A quantidade precisa ser finita.', 400);
-    const fingerprint: SurvivalActionFingerprint = {
+    const fingerprint: ContainerActionFingerprint = {
       campaignId, sessionId, actorUserId: userId, combatantId, itemId, quantity,
       liquidType, contaminated, kind: 'REFILL_CONTAINER',
     };
@@ -4524,7 +4309,7 @@ export class PrismaGameRepository implements GameRepository {
         });
         if (!session) throw new CampaignAccessError('A aventura não foi encontrada.', 404);
         await assertCanControlCampaignCharacterWithClient(transaction, sessionId, userId, combatantId);
-        const replay = await findPersistedSurvivalActionReplay(transaction, requestId, fingerprint);
+        const replay = await findPersistedContainerActionReplay(transaction, requestId, fingerprint);
         if (replay) return replay;
         const inventory = await transaction.adventureInventoryItem.findFirst({
           where: { combatantId, catalogItemId: itemId },
@@ -4547,14 +4332,14 @@ export class PrismaGameRepository implements GameRepository {
           data: {
             id: randomUUID(), campaignId, adventureId: sessionId, requestId,
             actorUserId: userId, kind: 'REFILL_CONTAINER',
-            result: persistedSurvivalActionResult(fingerprint, state),
+            result: persistedContainerActionResult(fingerprint, state),
           },
         });
         return state;
       });
     } catch (error) {
       if (!isPrismaUniqueConstraintError(error)) throw error;
-      const replay = await this.replaySurvivalActionAfterConflict(requestId, fingerprint);
+      const replay = await this.replayContainerActionAfterConflict(requestId, fingerprint);
       if (replay) return replay;
       throw error;
     }
@@ -5668,6 +5453,46 @@ export class PrismaGameRepository implements GameRepository {
           status: 'ACTIVE',
         },
       });
+      const globalItems = await transaction.globalCatalogEntry.findMany({
+        where: { isActive: true, category: { notIn: ['EXP e progressão', 'Magias', 'Poderes'] } },
+      });
+      for (const source of globalItems) {
+        const existing = await transaction.campaignItem.findFirst({
+          where: { campaignId: campaign.id, globalEntryId: source.id },
+        });
+        if (existing) continue;
+        const copy = await transaction.campaignCatalogCopy.create({
+          data: {
+            campaignId: campaign.id,
+            globalEntryId: source.id,
+            category: source.category,
+            name: source.name,
+            description: source.description,
+            payload: jsonInput(source.payload),
+            mechanics: jsonInput(source.mechanics),
+            sourceVersion: source.version,
+          },
+        });
+        await transaction.campaignItem.create({
+          data: {
+            campaignId: campaign.id,
+            name: source.name,
+            description: source.description,
+            category: source.category,
+            weightGrams: source.weightGrams,
+            basePriceBronze: source.basePriceBronze,
+            sellPercent: source.sellPercent,
+            maxStack: source.maxStack ?? 99,
+            itemType: source.itemType ?? 'GENERAL',
+            liquidDensityGramsPerLiter: source.liquidDensityGramsPerLiter,
+            globalEntryId: source.id,
+            globalSourceVersion: source.version,
+            catalogCopyId: copy.id,
+            mechanics: jsonInput(source.mechanics),
+            properties: jsonInput(source.payload),
+          },
+        });
+      }
       const linkedCharacters = await transaction.combatant.updateMany({
         where: {
           id: { in: characterIds },
@@ -5692,11 +5517,10 @@ export class PrismaGameRepository implements GameRepository {
       const campaignItems: CampaignItem[] = (await transaction.campaignItem.findMany({
         where: { campaignId: campaign.id, isActive: true },
       })).map(mapCampaignItem);
-      const kitRules = normalizeSurvivalRules(
-        isRecord(campaign.survivalRules)
-          ? campaign.survivalRules as unknown as Partial<SurvivalRules>
-          : null,
-      );
+      const initialKit = [
+        { catalogItemName: 'Ração de viagem', quantity: 2 },
+        { catalogItemName: 'Cantil', quantity: 1 },
+      ];
       const initialKitRows: Array<{
         id: string;
         combatantId: string;
@@ -5713,9 +5537,8 @@ export class PrismaGameRepository implements GameRepository {
       }> = [];
       const initialKitRowsByCharacterItem = new Map<string, (typeof initialKitRows)[number]>();
       const kitStockUsage = new Map<string, number>();
-      if (kitRules.initialKitEnabled) {
-        for (const character of orderedCharacters) {
-          for (const kitItem of kitRules.initialKit) {
+      for (const character of orderedCharacters) {
+        for (const kitItem of initialKit) {
             const catalogItem = campaignItems.find((item) =>
               item.isActive &&
               item.name.toLocaleLowerCase() === kitItem.catalogItemName.toLocaleLowerCase(),
@@ -5730,8 +5553,7 @@ export class PrismaGameRepository implements GameRepository {
             if (totalQuantity > catalogItem.maxStack) {
               throw new CampaignAccessError('O kit inicial excede a quantidade permitida para um item.', 409);
             }
-            const container = catalogItem.category.toLocaleUpperCase().includes('CANTIL') ||
-              catalogItem.properties?.kind === 'CONTAINER';
+            const container = isContainerCatalogItem(catalogItem);
             if (existingKitRow) {
               existingKitRow.quantity = totalQuantity;
             } else {
@@ -5746,13 +5568,9 @@ export class PrismaGameRepository implements GameRepository {
                 liquidDensityGramsPerLiter: catalogItem.liquidDensityGramsPerLiter ?? null,
                 ...(container
                   ? {
-                      liquidCapacity: typeof catalogItem.properties?.capacity === 'number'
-                        ? catalogItem.properties.capacity
-                        : 1,
-                      liquidQuantity: typeof catalogItem.properties?.capacity === 'number'
-                        ? catalogItem.properties.capacity
-                        : 1,
-                      liquidType: 'Água',
+                      liquidCapacity: getContainerCapacity(catalogItem) ?? 1,
+                      liquidQuantity: getContainerCapacity(catalogItem) ?? 1,
+                      liquidType: getContainerLiquidType(catalogItem),
                       contaminated: false,
                     }
                   : {}),
@@ -5764,8 +5582,7 @@ export class PrismaGameRepository implements GameRepository {
             );
           }
         }
-        initialKitRows.push(...initialKitRowsByCharacterItem.values());
-      }
+      initialKitRows.push(...initialKitRowsByCharacterItem.values());
       for (const [itemId, quantity] of kitStockUsage) {
         const catalogItem = campaignItems.find((item) => item.id === itemId);
         if (
@@ -5885,13 +5702,10 @@ export class PrismaGameRepository implements GameRepository {
         select: {
           status: true,
           campaignId: true,
-          gameMinutes: true,
-          clockVersion: true,
           campaign: {
             select: {
               characterAssignmentsLockedAt: true,
               ruleSet: { select: { version: true } },
-              survivalRules: true,
             },
           },
         },
@@ -6118,43 +5932,6 @@ export class PrismaGameRepository implements GameRepository {
             payload: jsonInput({ creatureId: input.newCombatant.sheet.id, kind: input.newCombatant.sheet.kind }),
           },
         });
-      }
-
-      const survivalRules = normalizeSurvivalRules(
-        isRecord(session.campaign.survivalRules)
-          ? session.campaign.survivalRules as unknown as Partial<SurvivalRules>
-          : null,
-      );
-      if (survivalRules.enabled) {
-        const duration = Math.max(
-          0,
-          Math.min(
-            survivalRules.maxActionMinutes,
-            input.durationMinutes ?? survivalRules.defaultActionMinutes,
-          ),
-        );
-        if (duration > 0) {
-          const players = await transaction.combatant.findMany({
-            where: { campaignId: session.campaignId, kind: 'PLAYER' },
-            select: { id: true, hunger: true, thirst: true },
-          });
-          for (const player of players) {
-            await transaction.combatant.update({
-              where: { id: player.id },
-              data: {
-                hunger: Math.max(0, Math.min(100, Math.round(player.hunger - survivalRules.hungerPerHour * duration / 60))),
-                thirst: Math.max(0, Math.min(100, Math.round(player.thirst - survivalRules.thirstPerHour * duration / 60))),
-              },
-            });
-          }
-          await transaction.adventureSession.update({
-            where: { id: input.sessionId },
-            data: {
-              gameMinutes: { increment: duration },
-              clockVersion: { increment: 1 },
-            },
-          });
-        }
       }
 
       if (input.inventoryChanges.length > 0) {
@@ -7011,8 +6788,6 @@ function mapCombatant(record: {
   maxHp: number;
   armorBonus: number;
   shieldBonus: number;
-  hunger?: number;
-  thirst?: number;
   experience?: number;
   advancementPoints?: number;
   attributePoints?: number;
@@ -7042,8 +6817,6 @@ function mapCombatant(record: {
     maxHp: record.maxHp,
     armorBonus: record.armorBonus,
     shieldBonus: record.shieldBonus,
-    hunger: record.hunger ?? 100,
-    thirst: record.thirst ?? 100,
     experience: record.experience ?? 0,
     advancementPoints: record.advancementPoints ??
       ((record.attributePoints ?? 0) + (record.skillPoints ?? 0)),
@@ -7070,30 +6843,6 @@ function createMemoryMessage(
     ...(actorCombatantId ? { actorCombatantId } : {}),
     mechanics: structuredClone(mechanics),
   };
-}
-
-function advanceMemorySurvival(
-  state: AdventureState,
-  rules: SurvivalRules,
-  durationMinutes: number,
-  applySurvivalEffects = true,
-): void {
-  if (durationMinutes <= 0) return;
-  state.clock.gameMinutes += durationMinutes;
-  state.clock.version += 1;
-  state.clock.updatedAt = new Date().toISOString();
-  if (!applySurvivalEffects) return;
-  const hungerLoss = (rules.hungerPerHour * durationMinutes) / 60;
-  const thirstLoss = (rules.thirstPerHour * durationMinutes) / 60;
-  for (const character of state.combatants) {
-    if (character.kind !== 'PLAYER') continue;
-    character.hunger = Math.max(0, Math.min(100, Math.round((character.hunger ?? 100) - hungerLoss)));
-    character.thirst = Math.max(0, Math.min(100, Math.round((character.thirst ?? 100) - thirstLoss)));
-  }
-  if (state.character) {
-    state.character.hunger = state.combatants.find((item) => item.id === state.character.id)?.hunger ?? state.character.hunger;
-    state.character.thirst = state.combatants.find((item) => item.id === state.character.id)?.thirst ?? state.character.thirst;
-  }
 }
 
 function createMemoryEvent(
@@ -7641,16 +7390,6 @@ function mapAdventureRecord(
           }),
         },
       ])),
-      clock: {
-        gameMinutes: record.gameMinutes,
-        version: record.clockVersion,
-        updatedAt: record.updatedAt.toISOString(),
-      },
-      survivalRules: normalizeSurvivalRules(
-        isRecord(record.campaign.survivalRules)
-          ? record.campaign.survivalRules as unknown as Partial<SurvivalRules>
-          : null,
-      ),
       progressionRules: normalizeProgressionRules(
         isRecord(record.campaign.progressionRules)
           ? record.campaign.progressionRules as unknown as Partial<ProgressionRules>
@@ -7854,6 +7593,10 @@ function assertCarryLoadAllowed(state: AdventureState, combatantId: string): voi
   }
 }
 
+function isAbilityCatalogCategory(category: string): boolean {
+  return category === 'Magias' || category === 'Poderes';
+}
+
 function jsonInput(value: unknown): Prisma.InputJsonValue {
   const serialized = JSON.stringify(value);
   if (serialized === undefined) {
@@ -7986,6 +7729,32 @@ function mapGlobalCatalogEntry(entry: {
     liquidDensityGramsPerLiter: entry.liquidDensityGramsPerLiter ?? undefined,
     mechanics: parseItemMechanics(entry.mechanics),
   };
+}
+
+function getContainerCapacity(item: CampaignItem): number | undefined {
+  if (typeof item.properties?.capacity === 'number' &&
+    Number.isFinite(item.properties.capacity) &&
+    item.properties.capacity > 0) {
+    return item.properties.capacity;
+  }
+  if (item.mechanics.storage.status === 'CONFIGURED') {
+    const milliliters = item.mechanics.storage.value.liquidCapacityMilliliters;
+    if (milliliters > 0) return milliliters / 1000;
+  }
+  return undefined;
+}
+
+function isContainerCatalogItem(item: CampaignItem): boolean {
+  if (item.properties?.kind === 'CONTAINER') return true;
+  if (item.category.toLocaleUpperCase().includes('CANTIL')) return true;
+  return item.mechanics.kind.status === 'CONFIGURED' && item.mechanics.kind.value === 'CONTAINER';
+}
+
+function getContainerLiquidType(item: CampaignItem): string {
+  if (typeof item.properties?.liquidType === 'string' && item.properties.liquidType.trim()) {
+    return item.properties.liquidType.trim();
+  }
+  return 'Água';
 }
 
 function validateCampaignCatalogItem(item: CampaignItemInput): void {
@@ -8158,9 +7927,9 @@ function actionRequestKey(campaignId: string, requestId: string): string {
   return JSON.stringify([campaignId, requestId]);
 }
 
-function assertSameSurvivalFingerprint(
+function assertSameContainerFingerprint(
   stored: object,
-  expected: SurvivalActionFingerprint,
+  expected: ContainerActionFingerprint,
 ): void {
   const storedValues = new Map(Object.entries(stored));
   const expectedEntries = Object.entries(expected);
@@ -8221,8 +7990,8 @@ function readSkillImprovementReplay(
   return result.state as unknown as AdventureState;
 }
 
-function persistedSurvivalActionResult(
-  fingerprint: SurvivalActionFingerprint,
+function persistedContainerActionResult(
+  fingerprint: ContainerActionFingerprint,
   state: AdventureState,
 ): Prisma.InputJsonValue {
   return jsonInput({
@@ -8232,10 +8001,10 @@ function persistedSurvivalActionResult(
   });
 }
 
-async function findPersistedSurvivalActionReplay(
+async function findPersistedContainerActionReplay(
   client: PrismaClient | Prisma.TransactionClient,
   requestId: string,
-  fingerprint: SurvivalActionFingerprint,
+  fingerprint: ContainerActionFingerprint,
 ): Promise<AdventureState | undefined> {
   const record = await client.adventureActionRequest.findUnique({
     where: {
@@ -8271,7 +8040,7 @@ async function findPersistedSurvivalActionReplay(
   ) {
     throw new CampaignAccessError('O resultado anterior não contém dados de idempotência verificáveis.', 409);
   }
-  assertSameSurvivalFingerprint(result.fingerprint, fingerprint);
+  assertSameContainerFingerprint(result.fingerprint, fingerprint);
   return result.state as unknown as AdventureState;
 }
 

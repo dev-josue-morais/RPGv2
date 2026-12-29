@@ -172,9 +172,6 @@ model Campaign {
   currencyName                 String                        @default("Moedas")
   wallets                      CharacterWallet[]
   moneyMovements               MoneyMovement[]
-  survivalRules                Json?
-  survivalRulesVersion         Int                           @default(1)
-  survivalKit                  Json?
   progressionRules             Json?
   progressionRulesVersion      Int                           @default(1)
   economyRules                 Json?
@@ -224,9 +221,6 @@ model Combatant {
   campaignCharacterAssignments CampaignCharacterAssignment[]
   combatActions                AdventureCombatAction[]
   wallet                       CharacterWallet?
-  hunger                       Int                           @default(100)
-  thirst                       Int                           @default(100)
-  survivalDamageMinutes        Int                           @default(0)
   experience                   Int                           @default(0)
   advancementPoints            Int                           @default(0)
   attributePoints              Int                           @default(0)
@@ -317,8 +311,6 @@ model AdventureSession {
   combats        AdventureCombat[]
   actionRequests AdventureActionRequest[]
   creatureInstances AdventureCreatureInstance[]
-  gameMinutes    Int                      @default(0)
-  clockVersion   Int                      @default(1)
 
   @@unique([id, campaignId])
   @@index([campaignId, status])

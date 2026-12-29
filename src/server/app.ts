@@ -599,65 +599,6 @@ export function createApp(
     response.json({ removed: true });
   });
 
-  app.get('/api/campaigns/:campaignId/survival', async (request, response) => {
-    response.json({
-      rules: await repository.getSurvivalRules(
-        request.params.campaignId,
-        authenticatedUserId(response),
-      ),
-    });
-  });
-
-  app.put('/api/campaigns/:campaignId/survival', async (request, response) => {
-    if (!isRecord(request.body)) {
-      response.status(400).json({ error: 'Informe as regras de sobrevivência.' });
-      return;
-    }
-    const rules = await repository.updateSurvivalRules(
-      request.params.campaignId,
-      authenticatedUserId(response),
-      request.body,
-    );
-    realtime.publish(request.params.campaignId, 'CAMPAIGN_ROSTER_UPDATED', { survivalRules: rules });
-    response.json({ rules });
-  });
-
-  app.post('/api/adventures/:sessionId/clock', async (request, response) => {
-    if (!isRecord(request.body) || typeof request.body.combatantId !== 'string' || typeof request.body.durationMinutes !== 'number') {
-      response.status(400).json({ error: 'Informe a ficha e a duração.' });
-      return;
-    }
-    const ownerId = authenticatedUserId(response);
-    const state = await repository.advanceClock(
-      request.params.sessionId,
-      ownerId,
-      request.body.combatantId,
-      request.body.durationMinutes,
-      typeof request.body.requestId === 'string' ? request.body.requestId : undefined,
-    );
-    realtime.publish(state.campaign.id, 'ADVENTURE_ACTION', { adventure: state }, state.session.id);
-    response.json({ adventure: state });
-  });
-
-  app.post('/api/adventures/:sessionId/consume-food', async (request, response) => {
-    if (!isRecord(request.body) || typeof request.body.combatantId !== 'string' || typeof request.body.itemId !== 'string') {
-      response.status(400).json({ error: 'Informe a ficha e o alimento.' });
-      return;
-    }
-    const ownerId = authenticatedUserId(response);
-    const adventure = await adventures.getAdventure(request.params.sessionId, ownerId);
-    const state = await repository.consumeFood(
-      adventure.campaign.id,
-      request.params.sessionId,
-      ownerId,
-      request.body.combatantId,
-      request.body.itemId,
-      typeof request.body.quantity === 'number' ? request.body.quantity : 1,
-      typeof request.body.requestId === 'string' ? request.body.requestId : undefined,
-    );
-    realtime.publish(adventure.campaign.id, 'ADVENTURE_ACTION', { adventure: state }, adventure.session.id);
-    response.json({ adventure: state });
-  });
 
   app.post('/api/adventures/:sessionId/consume-drink', async (request, response) => {
     if (!isRecord(request.body) || typeof request.body.combatantId !== 'string' || typeof request.body.itemId !== 'string' || typeof request.body.quantity !== 'number') {
